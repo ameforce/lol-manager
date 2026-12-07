@@ -44,6 +44,8 @@ from lolmanager.core.role_setting_data import load_role_setting_data
 from lolmanager.core.runtime_events import RuntimeEvent, parse_runtime_event
 from lolmanager.core.match_timing import format_duration_mmss, load_match_timing_stats
 from lolmanager.core.opgg_rank import monitor_opgg_rank
+from lolmanager.core.postgame_match import MatchReport
+from lolmanager.gui.match_report import open_match_report
 from lolmanager.gui.champion_candidate_values import champion_tier_display
 from lolmanager.gui.log_view_model import (
     ROLE_CLEAR_STATES,
@@ -652,6 +654,9 @@ class LolManagerGui:
         self._external_sync_thread: Optional[threading.Thread] = None
         self._external_sync_last: Optional[_ExternalSyncSnapshot] = None
         self._rank_updates: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self._report_updates: queue.SimpleQueue[MatchReport | None] = queue.SimpleQueue()
+        self._recent_match_report: MatchReport | None = None
+        self._match_report_window: tuple[int, tk.Toplevel] | None = None
         self._last_confirmed_league_running: Optional[bool] = None
         self._stop_requested_at: Optional[float] = None
         self._restart_after_exit = False
@@ -842,7 +847,8 @@ class LolManagerGui:
 
         self._start_external_sync_worker()
         threading.Thread(
-            target=monitor_opgg_rank, args=(self._external_sync_stop, self._rank_updates.put),
+            target=monitor_opgg_rank,
+            args=(self._external_sync_stop, self._rank_updates.put, self._report_updates.put),
             name="opgg-rank", daemon=True,
         ).start()
         self._initialize_update_lifecycle()
@@ -1507,9 +1513,16 @@ class LolManagerGui:
 
         self._render_role_setting()
 
-        ttk.Label(root, textvariable=self.account_rank_var).pack(
-            side=tk.TOP, anchor=tk.W, pady=(8, 0)
+        rank_row = ttk.Frame(root)
+        rank_row.pack(side=tk.TOP, fill=tk.X, pady=(8, 0))
+        ttk.Label(rank_row, textvariable=self.account_rank_var).pack(side=tk.LEFT)
+        self._btn_match_report = ttk.Button(
+            rank_row,
+            text="최근 경기 신고 준비",
+            command=self._open_recent_match_report,
+            state=tk.DISABLED,
         )
+        self._btn_match_report.pack(side=tk.RIGHT, padx=(6, 0))
 
         btns = ttk.Frame(root)
         btns.pack(side=tk.TOP, fill=tk.X, pady=(10, 0))
@@ -1545,6 +1558,18 @@ class LolManagerGui:
 
         ttk.Separator(root).pack(side=tk.TOP, fill=tk.X, pady=(10, 8))
         self._build_status_footer(root)
+
+    def _open_recent_match_report(self) -> None:
+        report = self._recent_match_report
+        if report is None:
+            return
+        if self._match_report_window is not None:
+            game_id, window = self._match_report_window
+            if game_id == report.match.game_id and window.winfo_exists():
+                window.lift()
+                window.focus_set()
+                return
+        self._match_report_window = (report.match.game_id, open_match_report(self.root, report))
 
     def _build_status_footer(self, root: ttk.Frame) -> None:
         last = ttk.Frame(root)
@@ -2910,6 +2935,17 @@ class LolManagerGui:
             except queue.Empty:
                 if rank is not None:
                     self.account_rank_var.set(rank)
+        report_updates = getattr(self, "_report_updates", None)
+        if report_updates is not None:
+            while True:
+                try:
+                    self._recent_match_report = report_updates.get_nowait()
+                except queue.Empty:
+                    break
+                report_available = self._recent_match_report is not None
+                self._btn_match_report.state(
+                    ["!disabled" if report_available else "disabled"]
+                )
         state = None
         try:
             while True:
