@@ -4,7 +4,6 @@ from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
-    from pathlib import Path
     from lolmanager.platform.external_apps import LeagueClientExitGuard
 
 from lolmanager.core.client_state import ClientState
@@ -40,7 +39,6 @@ class RuntimeState:
     last_popup_click_at: dict[str, float] = field(default_factory=dict)
     last_restore_wait_log_state: dict[str, object] = field(default_factory=dict)
     league_exit_guard: LeagueClientExitGuard | None = None
-    postgame_review_dir: Path | None = None
     pick_target: str = ""
 
     def reset(self) -> None:
