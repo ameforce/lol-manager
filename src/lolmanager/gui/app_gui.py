@@ -5,11 +5,9 @@ import ctypes
 from dataclasses import dataclass
 import logging
 import os
-from pathlib import Path
 import queue
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from typing import Callable, Optional
@@ -64,7 +62,6 @@ from lolmanager.platform.paths import (
     user_data_dir,
 )
 from lolmanager.platform.runtime import is_frozen
-from lolmanager.platform.scoreboard_report import ScoreboardReporter
 from lolmanager.platform.external_apps import (
     LeagueClientExitGuard,
     close_running_opgg,
@@ -660,13 +657,6 @@ class LolManagerGui:
         self._report_updates: queue.SimpleQueue[MatchReport | None] = queue.SimpleQueue()
         self._recent_match_report: MatchReport | None = None
         self._match_report_window: tuple[int, tk.Toplevel] | None = None
-        self._report_watch_started_at = time.time()
-        self._last_auto_report_game: int | None = None
-        self._scoreboard_reporter = ScoreboardReporter(self._external_sync_stop)
-        try:
-            self._report_review_temp = tempfile.TemporaryDirectory(prefix="lolmanager-report-")
-        except OSError:
-            self._report_review_temp = None
         self._last_confirmed_league_running: Optional[bool] = None
         self._stop_requested_at: Optional[float] = None
         self._restart_after_exit = False
@@ -1344,12 +1334,6 @@ class LolManagerGui:
                     handles.add(_top_hwnd(int(win.winfo_id())))
                 except Exception:
                     pass
-        report_window = getattr(self, "_match_report_window", None)
-        if report_window is not None:
-            try:
-                handles.add(_top_hwnd(int(report_window[1].winfo_id())))
-            except tk.TclError:
-                pass
         return _top_hwnd(foreground) in handles
 
     def _auto_iconify_manager_if_unfocused(
@@ -1585,18 +1569,7 @@ class LolManagerGui:
                 window.lift()
                 window.focus_set()
                 return
-        window = open_match_report(
-            self.root, report, self._scoreboard_reporter, self._finish_match_report_review
-        )
-        self._match_report_window = (report.match.game_id, window)
-
-    def _finish_match_report_review(self, game_id: int) -> None:
-        review = getattr(self, "_report_review_temp", None)
-        if review is not None:
-            try:
-                (Path(review.name) / f"{game_id}.done").touch()
-            except OSError:
-                self._append_log("[GUI] 신고 검토 종료를 자동화 프로세스에 전달하지 못했습니다.\n")
+        self._match_report_window = (report.match.game_id, open_match_report(self.root, report))
 
     def _build_status_footer(self, root: ttk.Frame) -> None:
         last = ttk.Frame(root)
@@ -2431,9 +2404,6 @@ class LolManagerGui:
         else:
             cmd = [sys.executable, "-m", "lolmanager", "--cli"]
         cmd.append("--runtime-events")
-        review = getattr(self, "_report_review_temp", None)
-        if review is not None:
-            cmd.extend(["--postgame-review-dir", review.name])
         if preference_saved:
             cmd.extend(
                 [
@@ -2967,25 +2937,15 @@ class LolManagerGui:
                     self.account_rank_var.set(rank)
         report_updates = getattr(self, "_report_updates", None)
         if report_updates is not None:
-            updated = False
             while True:
                 try:
                     self._recent_match_report = report_updates.get_nowait()
                 except queue.Empty:
                     break
-                updated = True
-            if updated:
-                report = self._recent_match_report
-                self._btn_match_report.state(["!disabled" if report is not None else "disabled"])
-                if (
-                    report is not None and report.from_scoreboard
-                    and report.match.finished_at >= self._report_watch_started_at
-                    and report.match.game_id != self._last_auto_report_game
-                ):
-                    self._last_auto_report_game = report.match.game_id
-                    if self._is_root_iconic():
-                        self._show_root_noactivate()
-                    self._open_recent_match_report()
+                report_available = self._recent_match_report is not None
+                self._btn_match_report.state(
+                    ["!disabled" if report_available else "disabled"]
+                )
         state = None
         try:
             while True:
@@ -3347,12 +3307,6 @@ class LolManagerGui:
                     proc.wait(timeout=0.4)
                 except Exception:
                     pass
-        review = getattr(self, "_report_review_temp", None)
-        if review is not None:
-            try:
-                review.cleanup()
-            except OSError:
-                pass
         try:
             self.root.destroy()
         except Exception:
