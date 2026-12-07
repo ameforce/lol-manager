@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from lolmanager.core.lcu_client import (
     GAMEFLOW_SESSION_ENDPOINT,
@@ -113,15 +114,32 @@ def _report_player(
 
 
 def read_match_report(
-    lcu: LcuClient, match: RecentMatch, *, own_riot_id: str, own_puuid: str
-) -> MatchReport:
+    lcu: LcuClient,
+    game_id: int,
+    *,
+    own_riot_id: str,
+    own_puuid: str,
+    history_match: RecentMatch | None,
+) -> MatchReport | None:
+    if history_match is not None and history_match.game_id != game_id:
+        return None
+    match = history_match
     players: dict[str, ReportPlayer] = {}
     stats = lcu.request("GET", _END_STATS)
     if (
         stats.ok
         and isinstance(stats.data, dict)
-        and stats.data.get("gameId") == match.game_id
+        and stats.data.get("gameId") == game_id
     ):
+        if match is None:
+            ended_ms = stats.data.get("endOfGameTimestamp")
+            if type(ended_ms) is not int or ended_ms <= 0:
+                return None
+            try:
+                finished_at = datetime.fromtimestamp(ended_ms / 1000, timezone.utc).timestamp()
+            except ValueError, OverflowError, OSError:
+                return None
+            match = RecentMatch(game_id, finished_at, str(stats.data.get("gameType") or ""))
         teams = stats.data.get("teams")
         if isinstance(teams, list):
             for team in teams:
@@ -135,12 +153,12 @@ def read_match_report(
                     if candidate:
                         players[candidate.riot_id.casefold()] = candidate
 
-    if not players:
-        detail = lcu.request("GET", f"/lol-match-history/v1/games/{match.game_id}")
+    if not players and history_match is not None:
+        detail = lcu.request("GET", f"/lol-match-history/v1/games/{game_id}")
         if (
             detail.ok
             and isinstance(detail.data, dict)
-            and detail.data.get("gameId") == match.game_id
+            and detail.data.get("gameId") == game_id
         ):
             identities = detail.data.get("participantIdentities")
             if isinstance(identities, list):
@@ -156,6 +174,8 @@ def read_match_report(
                     if candidate:
                         players[candidate.riot_id.casefold()] = candidate
 
+    if match is None or not players:
+        return None
     ordered = sorted(
         players.values(), key=lambda player: (not player.disruption, player.riot_id.casefold())
     )

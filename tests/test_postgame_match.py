@@ -35,7 +35,9 @@ def test_report_prioritizes_official_leaver_flags_without_inferring_from_score()
         },
     )
 
-    report = read_match_report(lcu, MATCH, own_riot_id="Self#KR1", own_puuid="self")
+    report = read_match_report(
+        lcu, MATCH.game_id, own_riot_id="Self#KR1", own_puuid="self", history_match=MATCH
+    )
 
     assert report.match == MATCH
     assert report.players == (
@@ -61,7 +63,9 @@ def test_report_falls_back_to_match_details_when_postgame_scoreboard_is_gone():
             },
         ),
     ]
-    report = read_match_report(lcu, MATCH, own_riot_id="Self#KR1", own_puuid="self")
+    report = read_match_report(
+        lcu, MATCH.game_id, own_riot_id="Self#KR1", own_puuid="self", history_match=MATCH
+    )
 
     assert report.players == (ReportPlayer("Other#KR1"),)
     assert lcu.request.call_args_list == [
@@ -84,3 +88,27 @@ def test_reads_finished_time_and_queue_from_current_account_history():
 
     assert latest_match(lcu) is None
     assert latest_match(lcu) == MATCH
+
+
+def test_game_end_scoreboard_can_prepare_a_report_before_history_is_available():
+    lcu = Mock()
+    lcu.request.return_value = LcuResult(
+        200,
+        {
+            "gameId": MATCH.game_id,
+            "endOfGameTimestamp": 2_000_000,
+            "gameType": MATCH.game_type,
+            "teams": [
+                {"players": [{"summonerName": "Scoreboard Player", "leaver": True}]}
+            ],
+        },
+    )
+
+    report = read_match_report(
+        lcu, MATCH.game_id, own_riot_id="Self#KR1", own_puuid="self", history_match=None
+    )
+
+    assert report.match.game_id == MATCH.game_id
+    assert report.match.finished_at == MATCH.finished_at
+    assert report.players == (ReportPlayer("Scoreboard Player", "탈주 기록"),)
+    lcu.request.assert_called_once_with("GET", "/lol-end-of-game/v1/eog-stats-block")

@@ -31,7 +31,7 @@ OP.GG 데이터를 주기적으로 캐싱해 내가 픽하려는 챔피언 기�
 - 설정 GUI 자동 저장 및 오래된 추천 캐시 자동 갱신
 - PyInstaller 기반 단일 `LOLManager.exe` 빌드
 
-클라이언트가 최근 경기에서 탈주나 자리 비움을 기록한 경우 신고 준비 화면의 목록에 표시합니다. 팀 방해, 부정 행위, 랭크 조작 중 해당 사유를 선택하고 확인한 행동을 적은 뒤 내용을 복사할 수 있습니다. 최종 제출은 LoL 클라이언트의 대전 기록에서 진행합니다. [Riot 공식 신고 안내](https://support.riotgames.com/ko-kr/league-of-legends/security/report-a-player-after-a-game)
+클라이언트가 최근 경기에서 탈주나 자리 비움을 기록한 경우 신고 준비 화면의 목록에 표시합니다. 팀 방해, 부정 행위, 랭크 조작 중 해당 사유를 선택하고 확인한 행동을 적은 뒤 내용을 복사할 수 있습니다. 경기 종료 점수판에서 대상 옆 ⋯ 메뉴의 신고를 선택해 내용을 붙여넣고 제출합니다. 점수판을 닫았다면 내정보의 대전 기록에서 해당 플레이어를 우클릭해 신고 양식을 열 수 있습니다. [Riot 공식 신고 안내](https://support.riotgames.com/ko-kr/league-of-legends/security/player-reporting-guide-and-faq)
 
 ## Windows 로컬 빌드와 설치 (권장)
 
