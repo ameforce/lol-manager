@@ -39,6 +39,7 @@ class ReportPlayer:
 class MatchReport:
     match: RecentMatch
     players: tuple[ReportPlayer, ...]
+    from_scoreboard: bool = False
 
 
 def postgame_id(lcu: LcuClient) -> int | None:
@@ -153,6 +154,7 @@ def read_match_report(
                     if candidate:
                         players[candidate.riot_id.casefold()] = candidate
 
+    from_scoreboard = bool(players)
     if not players and history_match is not None:
         detail = lcu.request("GET", f"/lol-match-history/v1/games/{game_id}")
         if (
@@ -179,4 +181,4 @@ def read_match_report(
     ordered = sorted(
         players.values(), key=lambda player: (not player.disruption, player.riot_id.casefold())
     )
-    return MatchReport(match, tuple(ordered))
+    return MatchReport(match, tuple(ordered), from_scoreboard)

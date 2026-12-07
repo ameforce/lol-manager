@@ -90,6 +90,7 @@ from lolmanager.cli.champion_selection import (
 from lolmanager.cli.champ_select_swaps import monitor_champ_select_swaps
 from lolmanager.cli.postgame import (
     ContinueAfterGamePolicy,
+    PostgameReportReview,
     should_continue_after_game,
     PostgameController,
     # Compatibility re-exports used by existing callers.
@@ -2536,6 +2537,8 @@ def process_postgame(
     if not continuation_enabled():
         logger.info("한 게임 모드: 다음 게임 자동 진행을 하지 않고 postgame 화면에서 종료합니다.")
         return False
+    review_dir = RUNTIME_STATE.postgame_review_dir if RUNTIME_STATE.client_state == ClientState.INGAME else None
+    review: PostgameReportReview | None = None
     _set_client_state(ClientState.POSTGAME_SCORE, time.monotonic(), logger)
     end_stats_dismissed = False
     play_again_attempted = False
@@ -2675,6 +2678,13 @@ def process_postgame(
             time.sleep(interval_sec)
             continue
         if phase == PHASE_END_OF_GAME:
+            if lcu is not None and review_dir is not None:
+                if review is None:
+                    review = PostgameReportReview(review_dir, lcu)
+                if review.waiting():
+                    time.sleep(max(interval_sec, 0.25))
+                    continue
+                review_dir = None
             if not play_again_attempted:
                 play_again_attempt = _play_again_lcu_attempt(lcu, "엔드 이후", logger)
                 if play_again_attempt.completed:
@@ -3349,9 +3359,11 @@ def cli_main(argv: Optional[list[str]] = None) -> None:
         default=None,
         help=argparse.SUPPRESS,
     )
+    parser.add_argument("--postgame-review-dir", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv if argv is not None else sys.argv[1:])
     configure_event_stream(sys.stdout if args.runtime_events else None)
     RUNTIME_STATE.reset()
+    RUNTIME_STATE.postgame_review_dir = args.postgame_review_dir
     log_path = configure_runtime_logging(debug=bool(args.debug))
     install_exception_logger()
     logger = logging.getLogger("lolmanager")
