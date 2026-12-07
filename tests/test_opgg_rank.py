@@ -3,12 +3,15 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import time
+from types import SimpleNamespace
 from unittest import mock
 
 from bs4 import BeautifulSoup
 import pytest
 
-from lolmanager.core.opgg_rank import LeagueAccount, OpggRankClient, parse_opgg_rank
+from lolmanager.core import opgg_rank
+from lolmanager.core.opgg_rank import LeagueAccount, OpggRank, OpggRankClient, parse_opgg_rank
+from lolmanager.core.postgame_match import RecentMatch
 
 
 ACCOUNT = LeagueAccount("kr", "Test Player", "KR1")
@@ -16,12 +19,28 @@ ASSET = "https://c-lol-web.op.gg/production/_next/static/chunks/1874-test.js"
 PUBLIC_ID = "public-account-identifier"
 
 
-def profile(*, updated: float, tier: str, points: int, name="Test Player#KR1"):
+def profile(
+    *, updated: float, tier: str, points: int, name="Test Player#KR1", match_times=()
+):
     date = datetime.fromtimestamp(updated, timezone.utc).isoformat()
     graph = {
         "@graph": [
             {"@type": "ProfilePage", "dateModified": date},
             {"@type": "Person", "name": name},
+            {
+                "@type": "ItemList",
+                "itemListElement": [
+                    {
+                        "item": {
+                            "@type": "PlayGameAction",
+                            "startTime": datetime.fromtimestamp(
+                                int(finished), timezone.utc
+                            ).isoformat(),
+                        }
+                    }
+                    for finished in match_times
+                ],
+            },
         ]
     }
     action = ["$", "$L75", None, {"puuid": PUBLIC_ID, "initRenewableAt": None}]
@@ -88,3 +107,82 @@ def test_opgg_parser_rejects_a_different_player_and_preserves_zero_lp():
             profile(updated=now, tier="Master", points=1500, name="Someone Else#KR1"),
             ACCOUNT,
         )
+
+
+def test_profile_already_updated_but_recent_match_is_missing():
+    now = time.time()
+    finished = now - 50
+    client = OpggRankClient(mock.Mock(), mock.Mock(is_set=lambda: False))
+    cached = profile(updated=now, tier="Platinum 2", points=50, match_times=(finished - 1800,))
+    cached.select("section")[-1].decompose()  # Renewal does not depend on the old rank markup.
+    fresh = profile(updated=now, tier="Platinum 2", points=25, match_times=(finished,))
+    client._profile = mock.Mock(side_effect=[cached, fresh])
+    client._refresh = mock.Mock(return_value=True)
+
+    with mock.patch.object(opgg_rank, "_parse_rank", wraps=opgg_rank._parse_rank) as parse:
+        rank = client.lookup(ACCOUNT, finished, require_match=True)
+
+    client._refresh.assert_called_once_with(ACCOUNT, cached)
+    client._profile.assert_has_calls([mock.call(ACCOUNT), mock.call(ACCOUNT, fresh=True)])
+    parse.assert_called_once_with(fresh, datetime.fromtimestamp(now, timezone.utc).timestamp())
+    assert rank.label() == "솔로 랭크 · 플래티넘 2 · 25 LP"
+
+
+def test_renewal_success_with_delayed_history_keeps_rank_pending():
+    now = time.time()
+    finished = now - 50
+    missing = profile(updated=now, tier="Gold 1", points=5, match_times=(finished - 1800,))
+    current = profile(updated=now, tier="Gold 1", points=0, match_times=(finished,))
+    client = OpggRankClient(mock.Mock(), mock.Mock(is_set=lambda: False))
+    client._profile = mock.Mock(side_effect=[missing, missing, current])
+    client._refresh = mock.Mock(return_value=True)
+
+    assert client.lookup(ACCOUNT, finished, require_match=True) is None
+    assert client.lookup(ACCOUNT, finished, require_match=True).league_points == 0
+    client._refresh.assert_called_once()
+
+
+def test_monitor_waits_for_the_finished_game_in_lcu_and_retries_opgg(monkeypatch):
+    current_time = 100.0
+    wall_time = 10_000.0
+    previous = RecentMatch(100, wall_time - 2200, "MATCHED_GAME", 420)
+    finished = RecentMatch(102, wall_time - 5, "MATCHED_GAME", 420)
+    stop = mock.Mock()
+    stop.is_set.side_effect = (False, False, False, False, True)
+
+    def wait(seconds):
+        nonlocal current_time
+        current_time += 30 if current_time == 110.0 else seconds
+
+    stop.wait.side_effect = wait
+    monkeypatch.setattr(
+        opgg_rank,
+        "time",
+        SimpleNamespace(monotonic=lambda: current_time, time=lambda: wall_time),
+    )
+    monkeypatch.setattr(opgg_rank, "LcuClient", mock.MagicMock())
+    monkeypatch.setattr(opgg_rank, "current_league_account", lambda _lcu: ACCOUNT)
+    monkeypatch.setattr(
+        opgg_rank, "postgame_id", mock.Mock(side_effect=(None, 102, None, None))
+    )
+    monkeypatch.setattr(
+        opgg_rank, "latest_match", mock.Mock(side_effect=(previous, previous, finished, finished))
+    )
+    client = mock.Mock()
+    client.lookup.side_effect = (OpggRank("골드 1", 50, wall_time), None, OpggRank("골드 1", 24, wall_time))
+    monkeypatch.setattr(opgg_rank, "OpggRankClient", lambda _session, _stop: client)
+    notices = []
+
+    opgg_rank.monitor_opgg_rank(stop, notices.append)
+
+    assert client.lookup.call_args_list == [
+        mock.call(ACCOUNT, previous.finished_at, require_match=True),
+        mock.call(ACCOUNT, finished.finished_at, require_match=True),
+        mock.call(ACCOUNT, finished.finished_at, require_match=True),
+    ]
+    assert notices[-4:] == [
+        "솔로 랭크 · 대전 결과 대기",
+        "솔로 랭크 · 전적 갱신 중…",
+        "솔로 랭크 · 전적 갱신 대기",
+        "솔로 랭크 · 골드 1 · 24 LP",
+    ]
