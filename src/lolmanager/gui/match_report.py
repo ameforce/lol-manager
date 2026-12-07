@@ -10,7 +10,7 @@ from lolmanager.gui.ui_theme import ttk_text_palette
 
 
 _REPORT_GUIDE = (
-    "https://support.riotgames.com/ko-kr/league-of-legends/security/report-a-player-after-a-game"
+    "https://support.riotgames.com/ko-kr/league-of-legends/security/player-reporting-guide-and-faq"
 )
 _TEAM_DISRUPTION = "팀 방해"
 _REASONS = (_TEAM_DISRUPTION, "부정 행위", "랭크 조작")
@@ -51,7 +51,10 @@ def open_match_report(parent: tk.Misc, report: MatchReport) -> tk.Toplevel:
     ttk.Label(frame, textvariable=status, wraplength=380).pack(anchor=tk.W, pady=(5, 0))
     ttk.Label(
         frame,
-        text="LoL 클라이언트에서 프로필 → 대전 기록 → 해당 경기 → 플레이어 우클릭 → 신고",
+        text=(
+            "경기 종료 점수판에서 플레이어 옆 ⋯ → 신고\n"
+            "점수판을 닫았다면 내정보 → 대전 기록 → 해당 경기 → 플레이어 우클릭 → 신고"
+        ),
         wraplength=380,
     ).pack(anchor=tk.W, pady=(8, 0))
 
@@ -92,7 +95,7 @@ def open_match_report(parent: tk.Misc, report: MatchReport) -> tk.Toplevel:
         draft = "\n".join(lines)
         parent.clipboard_clear()
         parent.clipboard_append(draft)
-        status.set("신고 내용을 복사했습니다. LoL 클라이언트에서 붙여넣으세요.")
+        status.set("신고 내용을 복사했습니다. 점수판에서 신고 양식을 열고 붙여넣으세요.")
 
     buttons = ttk.Frame(frame)
     buttons.pack(fill=tk.X, pady=(8, 0))

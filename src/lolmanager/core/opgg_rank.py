@@ -384,12 +384,13 @@ def monitor_opgg_rank(
         account = None
         rank = None
         match = None
-        ended_id = None
+        ended_id = report_game_id = None
         history_wait_until = next_lookup = next_report = 0.0
         while not stop.is_set():
             current = current_league_account(lcu)
             if current != account:
-                account, rank, match, ended_id = current, None, None, None
+                account, rank, match = current, None, None
+                ended_id = report_game_id = None
                 history_wait_until = next_lookup = next_report = 0.0
                 publish("솔로 랭크 · 조회 중…" if account else "솔로 랭크 · LoL 로그인 대기")
                 if publish_report is not None:
@@ -420,27 +421,33 @@ def monitor_opgg_rank(
                 or (new_match and now >= history_wait_until)
             ):
                 history_wait_until = 0.0
+            report_match = match if not history_wait_until else None
+            report_id = report_match.game_id if report_match is not None else ended_id
+            if publish_report is not None and report_id is not None and report_id != report_game_id:
+                if report_game_id is not None:
+                    publish_report(None)
+                    report_game_id = None
+                if now >= next_report:
+                    report = read_match_report(
+                        lcu,
+                        report_id,
+                        own_riot_id=account.riot_id,
+                        own_puuid=account.puuid,
+                        history_match=report_match,
+                    )
+                    next_report = now + (5 if postgame == report_id else _REFRESH_RETRY_SEC)
+                    if report is not None and current_league_account(lcu) == account:
+                        publish_report(report)
+                        report_game_id = report_id
+
             if history_wait_until:
                 if new_postgame:
                     publish("솔로 랭크 · 대전 결과 대기")
-                    if publish_report is not None:
-                        publish_report(None)
                 stop.wait(5)
                 continue
 
             if new_match or new_postgame:
-                if publish_report is not None:
-                    publish_report(None)
                 publish("솔로 랭크 · 전적 갱신 중…")
-
-            if publish_report is not None and match is not None and now >= next_report:
-                report = read_match_report(
-                    lcu, match, own_riot_id=account.riot_id, own_puuid=account.puuid
-                )
-                next_report = now + _REFRESH_RETRY_SEC
-                if report.players and current_league_account(lcu) == account:
-                    publish_report(report)
-                    next_report = float("inf")
 
             if now >= next_lookup:
                 wall_time = time.time()
