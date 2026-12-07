@@ -3,15 +3,12 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-import time
 from typing import Callable, Optional
 
 from lolmanager.cli.matchmaking import MatchmakingContext
 from lolmanager.cli.runtime_state import POSTGAME_PHASES
 from lolmanager.core.aram import AramPreferences
 from lolmanager.core.gui_preferences import load_continue_after_game_preference
-from lolmanager.core.lcu_client import LcuClient
-from lolmanager.core.postgame_match import postgame_id
 
 
 def should_continue_after_game(value: object) -> bool:
@@ -46,21 +43,6 @@ class ContinueAfterGamePolicy:
             )
         self._last_value = saved
         return self._last_value
-
-
-class PostgameReportReview:
-    """Keep a GUI-started game's scoreboard available while its review is open."""
-
-    def __init__(self, directory: Path, lcu: LcuClient) -> None:
-        self.directory = directory
-        self.lcu = lcu
-        self.deadline = time.monotonic() + 120
-
-    def waiting(self) -> bool:
-        if time.monotonic() >= self.deadline or not self.directory.is_dir():
-            return False
-        game_id = postgame_id(self.lcu)
-        return game_id is not None and not (self.directory / f"{game_id}.done").exists()
 
 
 def _should_process_postgame_at_cycle(phase: object) -> bool:
