@@ -14,12 +14,7 @@ import requests
 
 from lolmanager.core.lcu_client import LcuClient
 from lolmanager.core.opgg_http import next_page_stream, read_limited_text_response
-from lolmanager.core.postgame_match import (
-    MatchReport,
-    latest_match,
-    postgame_id,
-    read_match_report,
-)
+from lolmanager.core.postgame_match import latest_match, postgame_id
 
 
 OPGG_ORIGIN = "https://op.gg"
@@ -52,10 +47,6 @@ class LeagueAccount:
     game_name: str
     tagline: str
     puuid: str = ""
-
-    @property
-    def riot_id(self) -> str:
-        return f"{self.game_name}#{self.tagline}"
 
     @property
     def profile_url(self) -> str:
@@ -373,28 +364,22 @@ class OpggRankClient:
         return {}
 
 
-def monitor_opgg_rank(
-    stop: Event,
-    publish: Callable[[str], None],
-    publish_report: Callable[[MatchReport | None], None] | None = None,
-) -> None:
+def monitor_opgg_rank(stop: Event, publish: Callable[[str], None]) -> None:
     lcu = LcuClient()
     with lcu.session, requests.Session() as session:
         opgg = OpggRankClient(session, stop)
         account = None
         rank = None
         match = None
-        ended_id = report_game_id = None
-        history_wait_until = next_lookup = next_report = 0.0
+        ended_id = None
+        history_wait_until = next_lookup = 0.0
         while not stop.is_set():
             current = current_league_account(lcu)
             if current != account:
                 account, rank, match = current, None, None
-                ended_id = report_game_id = None
-                history_wait_until = next_lookup = next_report = 0.0
+                ended_id = None
+                history_wait_until = next_lookup = 0.0
                 publish("솔로 랭크 · 조회 중…" if account else "솔로 랭크 · LoL 로그인 대기")
-                if publish_report is not None:
-                    publish_report(None)
             if account is None:
                 stop.wait(5)
                 continue
@@ -405,7 +390,7 @@ def monitor_opgg_rank(
             if new_postgame:
                 ended_id = postgame
                 history_wait_until = now + _HISTORY_WAIT_SEC
-                next_lookup = next_report = 0.0
+                next_lookup = 0.0
 
             latest = latest_match(lcu)
             new_match = latest is not None and (
@@ -414,31 +399,13 @@ def monitor_opgg_rank(
             )
             if new_match:
                 match = latest
-                next_lookup = next_report = 0.0
+                next_lookup = 0.0
 
             if match is not None and (
                 match.game_id == ended_id
                 or (new_match and now >= history_wait_until)
             ):
                 history_wait_until = 0.0
-            report_match = match if not history_wait_until else None
-            report_id = report_match.game_id if report_match is not None else ended_id
-            if publish_report is not None and report_id is not None and report_id != report_game_id:
-                if report_game_id is not None:
-                    publish_report(None)
-                    report_game_id = None
-                if now >= next_report:
-                    report = read_match_report(
-                        lcu,
-                        report_id,
-                        own_riot_id=account.riot_id,
-                        own_puuid=account.puuid,
-                        history_match=report_match,
-                    )
-                    next_report = now + (5 if postgame == report_id else _REFRESH_RETRY_SEC)
-                    if report is not None and current_league_account(lcu) == account:
-                        publish_report(report)
-                        report_game_id = report_id
 
             if history_wait_until:
                 if new_postgame:

@@ -1083,8 +1083,6 @@ class LcuClientTests(unittest.TestCase):
                 _no_ongoing_pick_order_swap_response(),
                 _FakeResponse(200, []),
                 _FakeResponse(200, []),
-                _FakeResponse(404, {"message": "not found"}),
-                _FakeResponse(200, []),
                 _FakeResponse(200, []),
                 _FakeResponse(
                     200,
@@ -1098,7 +1096,7 @@ class LcuClientTests(unittest.TestCase):
         result = client.dismiss_blocking_modal_decision()
 
         self.assertEqual(result.status, LcuOutcome.NO_CURRENT_ACTION)
-        self.assertEqual(len(session.calls), 10)
+        self.assertEqual(len(session.calls), 8)
         self.assertTrue(
             _has_endpoint_call(
                 session,
@@ -1120,8 +1118,6 @@ class LcuClientTests(unittest.TestCase):
                         _FakeResponse(200, {"id": 77, "state": state, "cellId": 2}),
                         _FakeResponse(200, []),
                         _FakeResponse(200, []),
-                        _FakeResponse(404, {"message": "not found"}),
-                        _FakeResponse(200, []),
                         _FakeResponse(200, []),
                         _FakeResponse(
                             200,
@@ -1141,7 +1137,7 @@ class LcuClientTests(unittest.TestCase):
                 result = client.dismiss_blocking_modal_decision()
 
                 self.assertEqual(result.status, LcuOutcome.NO_CURRENT_ACTION)
-                self.assertEqual(len(session.calls), 10)
+                self.assertEqual(len(session.calls), 8)
                 self.assertTrue(
                     _has_endpoint_call(
                         session,
@@ -1161,8 +1157,6 @@ class LcuClientTests(unittest.TestCase):
                 _FakeResponse(204),
                 _FakeResponse(200, []),
                 _FakeResponse(200, []),
-                _FakeResponse(404, {"message": "not found"}),
-                _FakeResponse(200, []),
                 _FakeResponse(200, []),
                 _FakeResponse(
                     200,
@@ -1176,7 +1170,7 @@ class LcuClientTests(unittest.TestCase):
         result = client.dismiss_blocking_modal_decision()
 
         self.assertEqual(result.status, LcuOutcome.NO_CURRENT_ACTION)
-        self.assertEqual(len(session.calls), 10)
+        self.assertEqual(len(session.calls), 8)
         self.assertTrue(
             _has_endpoint_call(
                 session,
@@ -1392,79 +1386,12 @@ class LcuClientTests(unittest.TestCase):
             )
         )
 
-    def test_dismiss_blocking_modal_acknowledges_v2_reporter_feedback(
-        self,
-    ) -> None:
-        session = _FakeSession(
-            [
-                *_no_pick_order_swap_responses(),
-                _FakeResponse(200, []),
-                _FakeResponse(200, []),
-                _FakeResponse(200, [{"key": "feedback-a", "title": "신고 피드백"}]),
-                _FakeResponse(204),
-            ]
-        )
-        client = LcuClient(lockfile=self.lockfile, session=session)
-
-        result = client.dismiss_blocking_modal_decision()
-
-        self.assertEqual(result.status, LcuOutcome.SUCCESS)
-        self.assertTrue(
-            _has_endpoint_call(
-                session,
-                method="GET",
-                suffix="/lol-player-behavior/v2/reporter-feedback",
-            )
-        )
-        self.assertTrue(
-            _has_endpoint_call(
-                session,
-                method="POST",
-                suffix="/lol-player-behavior/v2/reporter-feedback/feedback-a",
-            )
-        )
-
-    def test_dismiss_blocking_modal_deletes_v1_reporter_feedback(
-        self,
-    ) -> None:
-        session = _FakeSession(
-            [
-                *_no_pick_order_swap_responses(),
-                _FakeResponse(200, []),
-                _FakeResponse(200, []),
-                _FakeResponse(404, {"message": "not found"}),
-                _FakeResponse(200, [{"id": 7, "title": "신고 피드백"}]),
-                _FakeResponse(204),
-            ]
-        )
-        client = LcuClient(lockfile=self.lockfile, session=session)
-
-        result = client.dismiss_blocking_modal_decision()
-
-        self.assertEqual(result.status, LcuOutcome.SUCCESS)
-        self.assertTrue(
-            _has_endpoint_call(
-                session,
-                method="GET",
-                suffix="/lol-player-behavior/v1/reporter-feedback",
-            )
-        )
-        self.assertTrue(
-            _has_endpoint_call(
-                session,
-                method="DELETE",
-                suffix="/lol-player-behavior/v1/reporter-feedback/7",
-            )
-        )
-
     def test_dismiss_blocking_modal_acknowledges_ranked_notification(
         self,
     ) -> None:
         session = _FakeSession(
             [
                 *_no_pick_order_swap_responses(),
-                _FakeResponse(200, []),
-                _FakeResponse(200, []),
                 _FakeResponse(200, []),
                 _FakeResponse(200, []),
                 _FakeResponse(200, []),
@@ -1513,8 +1440,6 @@ class LcuClientTests(unittest.TestCase):
                 _FakeResponse(200, []),
                 _FakeResponse(200, []),
                 _FakeResponse(200, []),
-                _FakeResponse(200, []),
-                _FakeResponse(200, []),
                 _FakeResponse(
                     200,
                     {"accountId": 0, "body": "", "id": 0, "msgId": "", "title": ""},
@@ -1536,7 +1461,7 @@ class LcuClientTests(unittest.TestCase):
         result = client.dismiss_blocking_modal_decision()
 
         self.assertEqual(result.status, LcuOutcome.NO_CURRENT_ACTION)
-        self.assertEqual(len(session.calls), 10)
+        self.assertEqual(len(session.calls), 8)
         self.assertTrue(
             _has_endpoint_call(
                 session, method="GET", suffix="/lol-ranked/v1/notifications"
@@ -1549,8 +1474,6 @@ class LcuClientTests(unittest.TestCase):
         session = _FakeSession(
             [
                 *_no_pick_order_swap_responses(),
-                _FakeResponse(200, []),
-                _FakeResponse(200, []),
                 _FakeResponse(200, []),
                 _FakeResponse(200, []),
                 _FakeResponse(200, []),

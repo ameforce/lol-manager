@@ -11,7 +11,7 @@ import pytest
 
 from lolmanager.core import opgg_rank
 from lolmanager.core.opgg_rank import LeagueAccount, OpggRank, OpggRankClient, parse_opgg_rank
-from lolmanager.core.postgame_match import MatchReport, RecentMatch, ReportPlayer
+from lolmanager.core.postgame_match import RecentMatch
 
 
 ACCOUNT = LeagueAccount("kr", "Test Player", "KR1")
@@ -172,25 +172,8 @@ def test_monitor_waits_for_the_finished_game_in_lcu_and_retries_opgg(monkeypatch
     client.lookup.side_effect = (OpggRank("골드 1", 50, wall_time), None, OpggRank("골드 1", 24, wall_time))
     monkeypatch.setattr(opgg_rank, "OpggRankClient", lambda _session, _stop: client)
     notices = []
-    report_notices = []
-    previous_report = MatchReport(previous, (ReportPlayer("Previous#KR1"),))
-    scoreboard_report = MatchReport(finished, (ReportPlayer("Current#KR1", "탈주 기록"),))
-    read_report = mock.Mock(side_effect=(previous_report, scoreboard_report))
-    monkeypatch.setattr(opgg_rank, "read_match_report", read_report)
 
-    opgg_rank.monitor_opgg_rank(
-        stop, notices.append, lambda report: report_notices.append((current_time, report))
-    )
-
-    assert report_notices == [
-        (100.0, None),
-        (100.0, previous_report),
-        (105.0, None),
-        (105.0, scoreboard_report),
-    ]
-    assert read_report.call_args_list[-1] == mock.call(
-        mock.ANY, finished.game_id, own_riot_id=ACCOUNT.riot_id, own_puuid=ACCOUNT.puuid, history_match=None
-    )
+    opgg_rank.monitor_opgg_rank(stop, notices.append)
 
     assert client.lookup.call_args_list == [
         mock.call(ACCOUNT, previous.finished_at, require_match=True),
