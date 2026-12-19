@@ -88,6 +88,8 @@ LOLManager는 메인 창을 먼저 띄우고 백그라운드에서 OP.GG와 LoL�
 막기 위해 Start만 잠시 비활성화합니다. 창을 닫으면 추가 실행 시도도 중지합니다.
 
 LoL이 열려 있지 않으면 기존 Riot Client에 연결하거나 서비스를 시작합니다.
+Riot Client가 시스템 트레이에만 남아 로그인 정보를 조회할 수 없는 경우에는
+런처를 한 번 열고 기존 로그인 세션이 준비될 때까지 기다립니다.
 Riot의 로그인·약관 정보를 읽고 기존 동의가 확인되면 Play와 같은 로컬 API
 (`POST /product-launcher/v1/products/league_of_legends/patchlines/live`)로
 실행을 요청합니다. 약관 정보 로딩(464)이나 업데이트(424) 등으로 준비가
