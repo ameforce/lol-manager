@@ -516,6 +516,7 @@ class _FakeApiProcess:
 
 
 def test_find_running_riot_client_api_parses_cmdline(monkeypatch) -> None:
+    _isolate_app_env(monkeypatch)
     processes = [
         _FakeApiProcess({"name": "explorer.exe", "cmdline": None}),
         _FakeApiProcess(
@@ -579,6 +580,27 @@ def test_normal_riot_client_uses_only_its_validated_lockfile(
         assert endpoint == ("https://127.0.0.1:29543", ("riot", "local-key"))
     else:
         assert endpoint is None
+
+
+def test_tray_client_prefers_current_socket_to_stale_command_line(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    path = tmp_path / "Riot Games" / "Riot Client" / "Config" / "lockfile"
+    path.parent.mkdir(parents=True)
+    path.write_text("Riot Client:42:29544:current:https", encoding="utf-8")
+    proc = _FakeApiProcess({
+        "name": "RiotClientServices.exe",
+        "cmdline": ["--app-port=29543", "--remoting-auth-token=stale"],
+    })
+    monkeypatch.setattr(external_apps.psutil, "process_iter", lambda attrs: iter([proc]))
+    monkeypatch.setattr(
+        external_apps.LcuConnection, "is_trusted_local_connection", lambda _: True
+    )
+
+    assert external_apps._find_running_riot_client_api() == (
+        "https://127.0.0.1:29544", ("riot", "current")
+    )
 
 
 def test_free_localhost_port_returns_bindable_port() -> None:
@@ -721,6 +743,49 @@ def test_unregistered_route_and_slow_get_do_not_count_as_dispatch(riot) -> None:
     assert riot.get.call_count == 3
     assert riot.post.call_count == 1
     assert external_apps.time.now == 1.5
+
+
+def test_tray_mode_wakes_once_without_product_args_then_waits_for_login(
+    monkeypatch, tmp_path, riot
+) -> None:
+    exe = _touch_exe(tmp_path / "RiotClientServices.exe")
+    monkeypatch.setenv(external_apps.ENV_RIOT_CLIENT_SERVICES_EXE, str(exe))
+    wake = Mock(return_value=True)
+    monkeypatch.setattr(external_apps, "start_cmd_once", wake)
+    riot.get.side_effect = [
+        Mock(status_code=404), Mock(status_code=404), Mock(status_code=404),
+        external_apps.requests.ConnectTimeout(), _agreement("Pending"), _agreement(),
+    ]
+    assert external_apps.start_league_client_once(league_exe="")
+    wake.assert_called_once_with([str(exe)], logger=None)
+    assert riot.get.call_count == 6
+    assert riot.post.call_count == 1
+    assert riot.post.call_args.args[0].endswith(external_apps.RIOT_PRODUCT_LAUNCH_PATH)
+
+
+def test_new_service_registering_routes_does_not_get_a_second_process(
+    monkeypatch, riot
+) -> None:
+    start = Mock(return_value=True)
+    monkeypatch.setattr(external_apps, "_start_riot_client_services_with_api", start)
+    monkeypatch.setattr(
+        external_apps, "_find_running_riot_client_api",
+        Mock(side_effect=[None, _ENDPOINT, _ENDPOINT, _ENDPOINT]),
+    )
+    riot.get.side_effect = [Mock(status_code=404), Mock(status_code=404), _agreement()]
+
+    assert external_apps.launch_league_via_riot_client_api()
+    start.assert_called_once()
+    external_apps.start_cmd_once.assert_not_called()
+    assert riot.post.call_count == 1
+
+
+def test_play_route_missing_does_not_wake_an_active_client(riot) -> None:
+    riot.post.side_effect = [Mock(status_code=s) for s in (404, 404, 204)]
+
+    assert external_apps.launch_league_via_riot_client_api()
+    external_apps.start_cmd_once.assert_not_called()
+    assert riot.post.call_count == 3
 
 
 @pytest.mark.parametrize("status", [403, 424, 464])

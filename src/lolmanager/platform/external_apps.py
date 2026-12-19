@@ -626,10 +626,22 @@ def _find_running_riot_client_api() -> Optional[tuple[str, tuple[str, str]]]:
     for proc in psutil.process_iter(["name"]):
         if str(proc.info.get("name") or "").casefold() != RIOT_CLIENT_SERVICES_EXE_NAME.casefold():
             continue
+        # Switching to tray mode can rotate the port and credentials without
+        # changing the PID or the original command line. Prefer the live socket.
+        local = _env_dir("LOCALAPPDATA")
+        if local is not None:
+            conn = LcuConnection.from_lockfile(
+                local / "Riot Games" / "Riot Client" / "Config" / "lockfile"
+            )
+            if (
+                conn is not None
+                and conn.pid == proc.pid
+                and conn.protocol == "https"
+                and conn.is_trusted_local_connection()
+            ):
+                return conn.base_url, ("riot", conn.password)
         try:
             cmdline = proc.cmdline() or []
-        except psutil.AccessDenied:
-            cmdline = []
         except (psutil.Error, OSError):
             continue
         token = port = ""
@@ -644,19 +656,6 @@ def _find_running_riot_client_api() -> Optional[tuple[str, tuple[str, str]]]:
             and len(port) <= 5 and 0 < int(port) <= 65535
         ):
             return f"https://127.0.0.1:{port}", ("riot", token)
-        # A normally started Riot Client may not have explicit remoting flags.
-        local = _env_dir("LOCALAPPDATA")
-        if local is not None:
-            conn = LcuConnection.from_lockfile(
-                local / "Riot Games" / "Riot Client" / "Config" / "lockfile"
-            )
-            if (
-                conn is not None
-                and conn.pid == proc.pid
-                and conn.protocol == "https"
-                and conn.is_trusted_local_connection()
-            ):
-                return conn.base_url, ("riot", conn.password)
     return None
 
 
@@ -666,16 +665,19 @@ def _free_localhost_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _start_riot_client_services_with_api(
-    *, league_exe: str = "", logger: Optional[logging.Logger] = None
-) -> bool:
-    riot_exe = riot_client_services_exe_path(league_exe=league_exe)
-    valid_riot_exe = _validate_app_exe_path(
-        riot_exe,
+def _validated_riot_exe(league_exe: str, logger: Optional[logging.Logger]) -> str:
+    return _validate_app_exe_path(
+        riot_client_services_exe_path(league_exe=league_exe),
         expected_name=RIOT_CLIENT_SERVICES_EXE_NAME,
         env_name=ENV_RIOT_CLIENT_SERVICES_EXE,
         logger=logger,
     )
+
+
+def _start_riot_client_services_with_api(
+    *, league_exe: str = "", logger: Optional[logging.Logger] = None
+) -> bool:
+    valid_riot_exe = _validated_riot_exe(league_exe, logger)
     if not valid_riot_exe:
         return False
 
@@ -717,6 +719,7 @@ class _Startup:
 class _PlayResult(Enum):
     DISPATCHED = auto()
     WAIT = auto()
+    AGREEMENT_ROUTE_MISSING = auto()
     BLOCKED = auto()
 
 
@@ -744,6 +747,8 @@ def _request_riot_play(
             else:
                 if logger:
                     logger.info("Riot 로그인·약관 확인 응답: %s", agreement.status_code)
+                if agreement.status_code == 404:
+                    return _PlayResult.AGREEMENT_ROUTE_MISSING
                 if agreement.status_code in RIOT_STARTUP_RETRY_CODES:
                     return _PlayResult.WAIT
                 return _PlayResult.BLOCKED
@@ -795,6 +800,8 @@ def launch_league_via_riot_client_api(
     discovery_deadline = min(deadline, started + RIOT_CLIENT_DISCOVERY_TIMEOUT_SEC)
     startup.report("Riot Client를 준비하고 있습니다.")
     endpoint = _find_running_riot_client_api()
+    can_wake = endpoint is not None
+    missing_route_count = 0
     if endpoint is None and not startup.cancelled():
         if _league_client_process_seen():
             startup.already_running = True
@@ -819,6 +826,21 @@ def launch_league_via_riot_client_api(
                     return True
                 if result is _PlayResult.BLOCKED:
                     break
+                if result is _PlayResult.AGREEMENT_ROUTE_MISSING:
+                    missing_route_count += 1
+                else:
+                    missing_route_count = 0
+                # Tray mode still serves HTTP but unloads the login routes.
+                # Wake the existing launcher once, without issuing another Play.
+                if can_wake and missing_route_count >= 2 and not startup.cancelled():
+                    can_wake = False
+                    if _league_client_process_seen():
+                        startup.already_running = True
+                        return True
+                    riot_exe = _validated_riot_exe(league_exe, logger)
+                    if riot_exe:
+                        startup.report("백그라운드의 Riot Client를 열고 있습니다.")
+                        start_cmd_once([riot_exe], logger=logger)
 
             limit = deadline if endpoint or startup.riot_responded else discovery_deadline
             remaining = limit - time.monotonic()
@@ -881,20 +903,12 @@ def start_league_client_once(
     if startup.cancelled() or startup.riot_responded:
         return False
 
-    riot_exe = riot_client_services_exe_path(league_exe=league_exe)
-    valid_riot_exe = _validate_app_exe_path(
-        riot_exe,
-        expected_name=RIOT_CLIENT_SERVICES_EXE_NAME,
-        env_name=ENV_RIOT_CLIENT_SERVICES_EXE,
-        logger=logger,
-    )
+    valid_riot_exe = _validated_riot_exe(league_exe, logger)
     if valid_riot_exe:
         if start_cmd_once(
             [valid_riot_exe, *LEAGUE_RIOT_LAUNCH_ARGS], logger=logger
         ):
             return True
-    elif logger and str(riot_exe or "").strip():
-        logger.warning("Riot Client 실행 파일을 찾지 못했습니다: %s", riot_exe)
 
     valid_league_exe = _validate_app_exe_path(
         league_exe,
