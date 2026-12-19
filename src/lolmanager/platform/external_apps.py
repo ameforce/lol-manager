@@ -6,16 +6,20 @@ import os
 import secrets
 import socket
 import subprocess
+import threading
 import time
 import warnings
 from ctypes import wintypes
 from dataclasses import dataclass
+from enum import Enum, auto
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 import psutil
 import requests
 from urllib3.exceptions import InsecureRequestWarning
+
+from lolmanager.core.lcu_client import LcuConnection
 
 
 DEFAULT_LEAGUE_CLIENT_EXE = r"C:\Riot Games\League of Legends\LeagueClient.exe"
@@ -43,11 +47,16 @@ RIOT_PATCHLINE_ID = "live"
 RIOT_PRODUCT_LAUNCH_PATH = (
     f"/product-launcher/v1/products/{RIOT_PRODUCT_ID}/patchlines/{RIOT_PATCHLINE_ID}"
 )
-RIOT_CLIENT_API_READY_TIMEOUT_SEC = 15.0
+RIOT_AGREEMENT_PATH = "/eula/v1/agreement"
+RIOT_CLIENT_API_READY_TIMEOUT_SEC = 90.0
+RIOT_CLIENT_DISCOVERY_TIMEOUT_SEC = 15.0
 RIOT_CLIENT_API_REQUEST_TIMEOUT_SEC = (3.0, 5.0)
 RIOT_API_ACCEPTED_STATUS_CODES = frozenset({200, 201, 202, 204})
+# On a cold start, routes, saved agreement data and patches become ready
+# independently. 464 is also returned while a previous acceptance is loading.
+RIOT_STARTUP_RETRY_CODES = frozenset({401, 404, 424, 464, 502, 503, 504})
 
-LEAGUE_LAUNCH_VERIFY_TIMEOUT_SEC = 10.0
+LEAGUE_LAUNCH_VERIFY_TIMEOUT_SEC = 30.0
 LEAGUE_LAUNCH_VERIFY_POLL_SEC = 1.0
 
 RIOT_CLIENT_WINDOW_TITLE = "Riot Client"
@@ -614,12 +623,14 @@ def _league_client_process_seen() -> bool:
 
 
 def _find_running_riot_client_api() -> Optional[tuple[str, tuple[str, str]]]:
-    for proc in psutil.process_iter(["name", "cmdline"]):
+    for proc in psutil.process_iter(["name"]):
+        if str(proc.info.get("name") or "").casefold() != RIOT_CLIENT_SERVICES_EXE_NAME.casefold():
+            continue
         try:
-            if str(proc.info.get("name") or "").casefold() != RIOT_CLIENT_SERVICES_EXE_NAME.casefold():
-                continue
-            cmdline = proc.info.get("cmdline") or []
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            cmdline = proc.cmdline() or []
+        except psutil.AccessDenied:
+            cmdline = []
+        except (psutil.Error, OSError):
             continue
         token = port = ""
         for arg in cmdline:
@@ -628,8 +639,24 @@ def _find_running_riot_client_api() -> Optional[tuple[str, tuple[str, str]]]:
                 token = text.split("=", 1)[1]
             elif text.startswith("--app-port="):
                 port = text.split("=", 1)[1]
-        if token and port:
+        if (
+            token and port.isascii() and port.isdecimal()
+            and len(port) <= 5 and 0 < int(port) <= 65535
+        ):
             return f"https://127.0.0.1:{port}", ("riot", token)
+        # A normally started Riot Client may not have explicit remoting flags.
+        local = _env_dir("LOCALAPPDATA")
+        if local is not None:
+            conn = LcuConnection.from_lockfile(
+                local / "Riot Games" / "Riot Client" / "Config" / "lockfile"
+            )
+            if (
+                conn is not None
+                and conn.pid == proc.pid
+                and conn.protocol == "https"
+                and conn.is_trusted_local_connection()
+            ):
+                return conn.base_url, ("riot", conn.password)
     return None
 
 
@@ -639,8 +666,10 @@ def _free_localhost_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _start_riot_client_services_with_api(*, logger: Optional[logging.Logger] = None) -> bool:
-    riot_exe = riot_client_services_exe_path()
+def _start_riot_client_services_with_api(
+    *, league_exe: str = "", logger: Optional[logging.Logger] = None
+) -> bool:
+    riot_exe = riot_client_services_exe_path(league_exe=league_exe)
     valid_riot_exe = _validate_app_exe_path(
         riot_exe,
         expected_name=RIOT_CLIENT_SERVICES_EXE_NAME,
@@ -662,59 +691,149 @@ def _start_riot_client_services_with_api(*, logger: Optional[logging.Logger] = N
     ) is not None
 
 
+@dataclass
+class _Startup:
+    stop: Optional[threading.Event] = None
+    on_progress: Optional[Callable[[str], None]] = None
+    last_message: str = ""
+    riot_responded: bool = False
+    already_running: bool = False
+
+    def report(self, message: str) -> None:
+        if self.on_progress and message != self.last_message:
+            self.on_progress(message)
+        self.last_message = message
+
+    def cancelled(self) -> bool:
+        return self.stop is not None and self.stop.is_set()
+
+    def wait(self, seconds: float) -> None:
+        if self.stop is not None:
+            self.stop.wait(seconds)
+        else:
+            time.sleep(seconds)
+
+
+class _PlayResult(Enum):
+    DISPATCHED = auto()
+    WAIT = auto()
+    BLOCKED = auto()
+
+
+def _request_riot_play(
+    http: requests.Session,
+    base_url: str,
+    startup: _Startup,
+    logger: Optional[logging.Logger],
+) -> _PlayResult:
+    """Only read agreement state. Consent and login are handled by Riot's UI."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", InsecureRequestWarning)
+            agreement = http.get(
+                base_url + RIOT_AGREEMENT_PATH,
+                timeout=(1.0, 2.0),
+                allow_redirects=False,
+            )
+            startup.riot_responded = True
+            if agreement.status_code == 200:
+                data = agreement.json()
+                if not isinstance(data, dict) or data.get("acceptance") != "Accepted":
+                    startup.report("Riot 로그인·약관 확인 대기 중입니다.")
+                    return _PlayResult.WAIT
+            else:
+                if logger:
+                    logger.info("Riot 로그인·약관 확인 응답: %s", agreement.status_code)
+                if agreement.status_code in RIOT_STARTUP_RETRY_CODES:
+                    return _PlayResult.WAIT
+                return _PlayResult.BLOCKED
+            if startup.cancelled():
+                return _PlayResult.BLOCKED
+            if _league_client_process_seen():
+                startup.already_running = True
+                return _PlayResult.DISPATCHED
+            try:
+                response = http.post(
+                    base_url + RIOT_PRODUCT_LAUNCH_PATH,
+                    timeout=RIOT_CLIENT_API_REQUEST_TIMEOUT_SEC,
+                    allow_redirects=False,
+                )
+            except requests.ReadTimeout:
+                # The server may have started League while processing this POST.
+                if logger:
+                    logger.info("Riot Client 실행 요청 응답 지연. 프로세스로 확인합니다.")
+                return _PlayResult.DISPATCHED
+    except (requests.RequestException, ValueError) as exc:
+        if logger:
+            logger.info("Riot Client API 준비 대기 (%s)", type(exc).__name__)
+        return _PlayResult.WAIT
+
+    status = response.status_code
+    if logger:
+        logger.info("Riot Client 실행 API 응답: %s", status)
+    if status in RIOT_API_ACCEPTED_STATUS_CODES:
+        return _PlayResult.DISPATCHED
+    if status not in RIOT_STARTUP_RETRY_CODES:
+        return _PlayResult.BLOCKED
+    if status == 424:
+        startup.report("LoL 업데이트 대기 중입니다. 완료되면 다시 실행합니다.")
+    elif status in {401, 464}:
+        startup.report("Riot 로그인·약관 확인 대기 중입니다.")
+    return _PlayResult.WAIT
+
+
 def launch_league_via_riot_client_api(
     *,
     logger: Optional[logging.Logger] = None,
     ready_timeout_sec: float = RIOT_CLIENT_API_READY_TIMEOUT_SEC,
+    league_exe: str = "",
+    startup: Optional[_Startup] = None,
 ) -> bool:
+    startup = startup or _Startup()
+    started = time.monotonic()
+    deadline = started + max(0.0, float(ready_timeout_sec))
+    discovery_deadline = min(deadline, started + RIOT_CLIENT_DISCOVERY_TIMEOUT_SEC)
+    startup.report("Riot Client를 준비하고 있습니다.")
     endpoint = _find_running_riot_client_api()
-    if endpoint is None:
-        if not _start_riot_client_services_with_api(logger=logger):
+    if endpoint is None and not startup.cancelled():
+        if _league_client_process_seen():
+            startup.already_running = True
+            return True
+        if not _start_riot_client_services_with_api(league_exe=league_exe, logger=logger):
             return False
-        deadline = time.monotonic() + max(0.0, float(ready_timeout_sec))
-        while endpoint is None:
-            endpoint = _find_running_riot_client_api()
-            if endpoint or time.monotonic() >= deadline:
+        endpoint = _find_running_riot_client_api()
+
+    delay = 0.5
+    with requests.Session() as http:
+        http.trust_env = False
+        http.verify = False  # Riot's loopback service uses a self-signed certificate.
+        while not startup.cancelled():
+            if _league_client_process_seen():
+                startup.already_running = True
+                return True
+
+            if endpoint:
+                base_url, http.auth = endpoint
+                result = _request_riot_play(http, base_url, startup, logger)
+                if result is _PlayResult.DISPATCHED:
+                    return True
+                if result is _PlayResult.BLOCKED:
+                    break
+
+            limit = deadline if endpoint or startup.riot_responded else discovery_deadline
+            remaining = limit - time.monotonic()
+            if remaining <= 0 or startup.cancelled():
                 break
-            time.sleep(0.5)
-        if endpoint is None:
-            if logger:
-                logger.warning(
-                    "Riot Client API 준비 대기 시간 초과(%.1fs). 기존 실행 경로로 대체합니다.",
-                    float(ready_timeout_sec),
-                )
-            return False
+            startup.wait(min(delay, remaining))
+            if startup.cancelled() or time.monotonic() >= limit:
+                break
+            delay = min(delay * 2, 5.0) if endpoint else 0.5
+            # A login or patch can restart Riot with a new port and token.
+            endpoint = _find_running_riot_client_api()
 
-    base_url, auth = endpoint
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", InsecureRequestWarning)
-            response = requests.post(
-                base_url + RIOT_PRODUCT_LAUNCH_PATH,
-                auth=auth,
-                verify=False,
-                timeout=RIOT_CLIENT_API_REQUEST_TIMEOUT_SEC,
-            )
-    except requests.ReadTimeout:
-        if logger:
-            logger.info(
-                "Riot Client 실행 요청이 처리 중입니다(응답 지연). 실행 결과를 별도 확인합니다."
-            )
-        return True
-    except requests.RequestException as exc:
-        if logger:
-            logger.warning("Riot Client 실행 API 호출 실패: %s", type(exc).__name__)
-        return False
-
-    accepted = response.status_code in RIOT_API_ACCEPTED_STATUS_CODES
-    if logger:
-        level = logging.INFO if accepted else logging.WARNING
-        logger.log(
-            level,
-            "Riot Client 실행 API 응답: %s",
-            response.status_code,
-        )
-    return accepted
+    if not startup.cancelled() and logger:
+        logger.warning("Riot Client 준비를 확인하지 못했습니다(%.1f초).", time.monotonic() - started)
+    return False
 
 
 def verify_league_client_started(
@@ -722,9 +841,11 @@ def verify_league_client_started(
     timeout_sec: float = LEAGUE_LAUNCH_VERIFY_TIMEOUT_SEC,
     poll_sec: float = LEAGUE_LAUNCH_VERIFY_POLL_SEC,
     logger: Optional[logging.Logger] = None,
+    startup: Optional[_Startup] = None,
 ) -> bool:
+    startup = startup or _Startup()
     deadline = time.monotonic() + max(0.0, float(timeout_sec))
-    while True:
+    while not startup.cancelled():
         if _league_client_process_seen():
             if logger:
                 logger.info("LeagueClient 실행 확인 완료.")
@@ -733,9 +854,9 @@ def verify_league_client_started(
         now = time.monotonic()
         if now >= deadline:
             break
-        time.sleep(min(float(poll_sec), max(0.0, deadline - now)))
+        startup.wait(min(float(poll_sec), max(0.0, deadline - now)))
 
-    if logger:
+    if logger and not startup.cancelled():
         logger.warning(
             "LeagueClient 실행 확인 대기 시간 초과(%.1fs). "
             "Riot Client 로그인 상태 또는 클라이언트 업데이트 진행 여부를 확인하세요.",
@@ -748,9 +869,17 @@ def start_league_client_once(
     *,
     league_exe: str,
     logger: Optional[logging.Logger] = None,
+    startup: Optional[_Startup] = None,
 ) -> bool:
-    if launch_league_via_riot_client_api(logger=logger):
+    startup = startup or _Startup()
+    if launch_league_via_riot_client_api(
+        logger=logger, league_exe=league_exe, startup=startup
+    ):
         return True
+    # A second invocation after a response only focuses the launcher window.
+    # Limit legacy fallbacks to cases where we couldn't reach Riot at all.
+    if startup.cancelled() or startup.riot_responded:
+        return False
 
     riot_exe = riot_client_services_exe_path(league_exe=league_exe)
     valid_riot_exe = _validate_app_exe_path(
@@ -818,6 +947,7 @@ def close_riot_client_windows_after_launch(
     *,
     logger: Optional[logging.Logger] = None,
     settle_sec: float = RIOT_CLIENT_CLOSE_DELAY_SEC,
+    startup: Optional[_Startup] = None,
 ) -> int:
     if _truthy_env(ENV_KEEP_RIOT_CLIENT_WINDOW):
         if logger:
@@ -827,7 +957,10 @@ def close_riot_client_windows_after_launch(
             )
         return 0
 
-    time.sleep(max(0.0, float(settle_sec)))
+    startup = startup or _Startup()
+    startup.wait(max(0.0, float(settle_sec)))
+    if startup.cancelled():
+        return 0
     handles = _riot_client_window_handles()
     for handle in handles:
         try:
@@ -851,7 +984,10 @@ def ensure_external_apps_running_once(
     league_exe: Optional[str] = None,
     opgg_exe: Optional[str] = None,
     logger: Optional[logging.Logger] = None,
+    stop: Optional[threading.Event] = None,
+    on_progress: Optional[Callable[[str], None]] = None,
 ) -> ExternalAppsSession:
+    startup = _Startup(stop=stop, on_progress=on_progress)
     session = set_current_external_apps_session(ExternalAppsSession())
     league_exe = str(league_exe or league_client_exe_path())
     opgg_exe = str(opgg_exe or opgg_exe_path())
@@ -881,21 +1017,7 @@ def ensure_external_apps_running_once(
             "RUNNING" if opgg_running else "NOT_RUNNING",
         )
 
-    if not league_running:
-        ok = start_league_client_once(league_exe=str(league_exe), logger=logger)
-        if ok:
-            verified = verify_league_client_started(logger=logger)
-            if verified:
-                close_riot_client_windows_after_launch(logger=logger)
-        elif logger:
-            logger.warning(
-                "LoL 자동 실행 실패. 설치 경로가 다르면 환경 변수 %s에 "
-                "LeagueClient.exe 경로를, %s에 RiotClientServices.exe 경로를 "
-                "지정하세요.",
-                ENV_LEAGUE_CLIENT_EXE,
-                ENV_RIOT_CLIENT_SERVICES_EXE,
-            )
-    if valid_opgg_exe and not opgg_running:
+    if valid_opgg_exe and not opgg_running and not startup.cancelled():
         opgg_proc = start_exe_process_once(valid_opgg_exe, logger=logger)
         ok = opgg_proc is not None
         if opgg_proc is not None:
@@ -909,6 +1031,34 @@ def ensure_external_apps_running_once(
                 "OP.GG.exe 경로를 지정하세요.",
                 ENV_OPGG_EXE,
             )
+
+    if startup.cancelled():
+        return session
+    if league_running:
+        startup.report("LoL이 이미 실행 중입니다.")
+        return session
+
+    launched = start_league_client_once(
+        league_exe=league_exe, logger=logger, startup=startup
+    )
+    if startup.cancelled():
+        return session
+    if launched:
+        startup.report("LoL 클라이언트 실행을 확인하고 있습니다.")
+        if verify_league_client_started(logger=logger, startup=startup):
+            startup.report("LoL 클라이언트 실행을 확인했습니다.")
+            if not startup.already_running:
+                close_riot_client_windows_after_launch(logger=logger, startup=startup)
+            return session
+    elif logger and not startup.riot_responded:
+        logger.warning(
+            "LoL 자동 실행 실패. 설치 경로가 다르면 환경 변수 %s에 "
+            "LeagueClient.exe 경로를, %s에 RiotClientServices.exe 경로를 지정하세요.",
+            ENV_LEAGUE_CLIENT_EXE,
+            ENV_RIOT_CLIENT_SERVICES_EXE,
+        )
+    if not startup.cancelled():
+        startup.report("Riot 로그인·약관·업데이트 확인 후 Play를 눌러 주세요.")
     return session
 
 

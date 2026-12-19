@@ -83,15 +83,22 @@ LOLManager를 직접 활성화하면 포커스가 LOLManager에 있는 동안 �
 앞으로 가져오고 버튼을 가린 창을 치우세요. LCU API로 처리하는 작업은 기존처럼
 백그라운드에서 동작합니다.
 
-LoL이 실행 중이 아니면 Riot Client가 Play 버튼에 사용하는 로컬 API
+LOLManager는 메인 창을 먼저 띄우고 백그라운드에서 OP.GG와 LoL을 준비합니다.
+진행 상황은 창 하단과 Log에서 확인할 수 있습니다. 준비 중에는 중복 실행을
+막기 위해 Start만 잠시 비활성화합니다. 창을 닫으면 추가 실행 시도도 중지합니다.
+
+LoL이 열려 있지 않으면 기존 Riot Client에 연결하거나 서비스를 시작합니다.
+Riot의 로그인·약관 정보를 읽고 기존 동의가 확인되면 Play와 같은 로컬 API
 (`POST /product-launcher/v1/products/league_of_legends/patchlines/live`)로
-클라이언트를 직접 실행합니다. Play 버튼을 누를 필요 없이 로그인 세션이 있으면
-LoL 클라이언트가 바로 기동됩니다. Riot Client 서비스가 아직 떠 있지 않으면
-임시 토큰/포트를 지정해 Riot Client 서비스를 먼저 기동한 후 같은 API를
-호출합니다. 이 경로를 사용할 수 없으면 `--launch-product` 실행 인자,
-그다음에는 설정된 `LeagueClient.exe` 직접 실행으로 대체(fallback)합니다.
-실행 후에는 짧은 대기 시간 동안 LeagueClient 프로세스 기동 여부를 확인하고
-그 결과를 로그로 남깁니다. LOLManager가 직접 실행에 성공하면 화면에 남은
+실행을 요청합니다. 약관 정보 로딩(464)이나 업데이트(424) 등으로 준비가
+늦어지면 최대 90초 동안 상태를 다시 확인합니다. 로그인이 필요하거나 새 약관이
+표시되면 Riot Client에서 직접 처리해 주세요. LOLManager가 약관에 동의하지는
+않습니다. 대기 중 직접 Play를 눌러 LoL이 시작되면 추가 요청을 보내지 않습니다.
+
+API에 연결할 수 없을 때만 `--launch-product` 실행 인자와 설정된
+`LeagueClient.exe` 직접 실행을 차례로 시도합니다. 실행 요청이 접수되거나
+응답이 지연되면 재요청을 멈추고 최대 30초간 LeagueClient 프로세스를
+확인합니다. LOLManager가 직접 실행에 성공하면 화면에 남은
 Riot Client 창에 정상 종료 메시지를 보내 창을 닫습니다(백그라운드 서비스는
 유지되며 롤 클라이언트에는 영향이 없습니다). `LOLMANAGER_KEEP_RIOT_CLIENT_WINDOW=1`
 로 이 동작을 끌 수 있습니다. LoL 클라이언트가 종료되면 LOLManager는 신뢰된

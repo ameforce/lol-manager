@@ -309,6 +309,21 @@ class LcuConnection:
     password: str
     protocol: str
 
+    @classmethod
+    def from_lockfile(cls, path: Path) -> Optional[LcuConnection]:
+        try:
+            raw = path.read_text(encoding="utf-8").strip()
+            _name, pid_raw, port_raw, password, protocol = raw.split(":")
+            pid, port = int(pid_raw), int(port_raw)
+        except (OSError, ValueError):
+            return None
+        if not password or protocol not in {"http", "https"}:
+            return None
+        return cls(pid=pid, port=port, password=password, protocol=protocol)
+
+    def is_trusted_local_connection(self) -> bool:
+        return _default_lcu_connection_validator(self)
+
     @property
     def base_url(self) -> str:
         return f"{self.protocol}://127.0.0.1:{self.port}"
@@ -668,26 +683,7 @@ class LcuClient:
         self.last_champ_select_action_timings: dict[str, float] = {}
 
     def read_connection(self) -> Optional[LcuConnection]:
-        try:
-            raw = self.lockfile.read_text(encoding="utf-8").strip()
-        except OSError:
-            return None
-        if not raw:
-            return None
-
-        parts = raw.split(":")
-        if len(parts) != 5:
-            return None
-
-        _name, pid_raw, port_raw, password, protocol = parts
-        try:
-            pid = int(pid_raw)
-            port = int(port_raw)
-        except ValueError:
-            return None
-        if not password or protocol not in {"http", "https"}:
-            return None
-        return LcuConnection(pid=pid, port=port, password=password, protocol=protocol)
+        return LcuConnection.from_lockfile(self.lockfile)
 
     def _read_trusted_connection(self) -> tuple[Optional[LcuConnection], str]:
         conn = self.read_connection()
