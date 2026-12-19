@@ -19,6 +19,7 @@ if __package__ in (None, ""):
     except Exception:
         pass
 
+from lolmanager.launcher import main as main
 from lolmanager.platform.external_apps import (
     LeagueClientExitGuard,
     close_running_opgg,
@@ -4672,26 +4673,6 @@ def _run_automation(
                 return
 
         logger.info("다음 매칭 사이클을 시작합니다.")
-
-
-def main(argv: Optional[list[str]] = None) -> None:
-    argv_list = list(argv) if argv is not None else sys.argv[1:]
-    if argv_list:
-        cli_argv = [a for a in argv_list if a != "--cli"]
-        cli_main(cli_argv)
-        return
-
-    configure_runtime_logging()
-    install_exception_logger()
-    logger = logging.getLogger("lolmanager")
-    try:
-        ensure_external_apps_running_once(logger=logger)
-    except Exception as exc:
-        logger.warning("외부 앱 자동 실행 점검 실패: %s", exc)
-
-    from lolmanager.gui.app_gui import main as run_app_gui
-
-    run_app_gui()
 
 
 if __name__ == "__main__":

@@ -158,7 +158,7 @@ uv run --with pyinstaller pyinstaller ^
   --add-data "%LM_BUILD_VERSION_FILE%;lolmanager\core" ^
   --add-data "src\lolmanager\resources;lolmanager\resources" ^
   --collect-all "ttkbootstrap" ^
-  "src\lolmanager\cli\entrypoint.py" >>"%LM_LOG%" 2>&1
+  "src\lolmanager\launcher.py" >>"%LM_LOG%" 2>&1
 
 if errorlevel 1 (
     echo [ERROR] pyinstaller failed

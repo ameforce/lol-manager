@@ -9,11 +9,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
-SRC = ROOT / "src"
-if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from lolmanager import launcher
 from lolmanager.core.auto_updater import (
     PendingUpdate,
     ReleaseUpdateCandidate,
@@ -21,6 +19,7 @@ from lolmanager.core.auto_updater import (
     StartupUpdateStatus,
     UpdateError,
 )
+from lolmanager.gui import app_gui
 from lolmanager.gui.app_gui import (
     EXTERNAL_SYNC_MS,
     UPDATE_CLEANUP_RETRY_MS,
@@ -551,6 +550,95 @@ class GuiRuntimePolicyTests(unittest.TestCase):
         self.assertEqual(snapshot.rect, rect)
         self.assertTrue(snapshot.league_running)
         self.assertTrue(snapshot.league_foreground)
+
+    def test_gui_launch_shows_window_before_scheduling_external_apps(self) -> None:
+        order = []
+        root = mock.Mock()
+        root.deiconify.side_effect = lambda: order.append("visible")
+        root.after_idle.side_effect = lambda cb: order.append(cb)
+        root.mainloop.side_effect = lambda: order.append("loop")
+        app = mock.Mock()
+        with (
+            mock.patch("lolmanager.core.runtime_logging.configure_runtime_logging"),
+            mock.patch("lolmanager.core.runtime_logging.install_exception_logger"),
+            mock.patch.object(app_gui, "user_data_dir", return_value=mock.Mock()),
+            mock.patch.object(app_gui.os, "chdir"),
+            mock.patch.object(app_gui.tk, "Tk", return_value=root),
+            mock.patch.object(app_gui, "_apply_readable_fonts"),
+            mock.patch.object(app_gui, "_apply_window_icon"),
+            mock.patch.object(app_gui, "_set_app_user_model_id"),
+            mock.patch.object(app_gui, "LolManagerGui", return_value=app),
+            mock.patch.object(app_gui, "ensure_external_apps_running_once") as ensure,
+        ):
+            launcher.main([])
+        self.assertEqual(order, ["visible", app._begin_external_startup, "loop"])
+        ensure.assert_not_called()
+        app.launch_staged_update_after_mainloop.assert_called_once()
+
+    def test_gui_handles_progress_while_riot_is_waiting_and_recovers_on_error(self) -> None:
+        gui = self._make_windowing_gui()
+        gui._external_sync_stop = threading.Event()
+        gui._startup_pending = True
+        gui._closing = False
+        gui._log_q = queue.Queue()
+        gui._commit_pending_last_message = mock.Mock()
+        gui.btn_start = _Button()
+        gui._persist_continue_after_game_preference = mock.Mock()
+        progress = threading.Event()
+        finished = threading.Event()
+        release = threading.Event()
+        workers = []
+
+        def wait_for_riot(*, logger, stop, on_progress):
+            workers.append((threading.current_thread(), stop))
+            on_progress("Riot 준비 중")
+            progress.set()
+            release.wait(3)
+            raise OSError("launcher unavailable")
+
+        def run_worker():
+            try:
+                LolManagerGui._run_external_startup(gui)
+            finally:
+                finished.set()
+
+        gui._run_external_startup = run_worker
+        with (
+            mock.patch.object(app_gui, "ensure_external_apps_running_once", wait_for_riot),
+            self.assertLogs("lolmanager", "ERROR"),
+        ):
+            gui._begin_external_startup()
+            try:
+                self.assertTrue(progress.wait(2))
+                self.assertIsNot(workers[0][0], threading.current_thread())
+                self.assertIs(workers[0][1], gui._external_sync_stop)
+                gui._poll_log_queue()
+                gui._append_log.assert_called_with("Riot 준비 중")
+                gui.start()
+                gui._persist_continue_after_game_preference.assert_not_called()
+                self.assertTrue(gui._startup_pending)
+            finally:
+                release.set()
+                self.assertTrue(finished.wait(2))
+
+        gui._poll_log_queue()
+        self.assertFalse(gui._startup_pending)
+        self.assertEqual(gui.btn_start.state, app_gui.tk.NORMAL)
+        self.assertIn("Play", gui._append_log.call_args.args[0])
+        self.assertIsNone(gui.proc)
+
+    def test_startup_does_not_arm_exit_on_unknown_or_hide_before_league_appears(self) -> None:
+        gui = self._make_windowing_gui()
+        gui._startup_pending = True
+        for running in (None, False, False):
+            gui._external_sync_q.put(self._snapshot(in_game=False, league_running=running))
+            gui._sync_external_state()
+            self.assertFalse(gui._client_seen_once)
+            self.assertIn("시작 중", gui.client_visible_var.value)
+        gui._external_sync_q.put(self._snapshot(in_game=False, league_running=True))
+        gui._sync_external_state()
+        self.assertEqual(gui.root.iconify_calls, 0)
+        self.assertFalse(gui.root.destroyed)
 
     def test_stopped_automation_recovers_window_after_game_exit(self) -> None:
         gui = self._make_windowing_gui()

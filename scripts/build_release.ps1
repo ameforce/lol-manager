@@ -119,7 +119,7 @@ $pyInstallerArgs = @(
     '--distpath', $releaseDir,
     '--workpath', $pyInstallerWork,
     '--specpath', $specDir,
-    (Join-Path $repoRoot 'src\lolmanager\cli\entrypoint.py')
+    (Join-Path $repoRoot 'src\lolmanager\launcher.py')
 )
 
 Write-Host "[BUILD] portable EXE: $portableName"

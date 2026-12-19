@@ -2,9 +2,21 @@ from __future__ import annotations
 
 import logging
 import subprocess
+import threading
 from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
 
 from lolmanager.platform import external_apps
+
+
+@pytest.fixture(autouse=True)
+def _isolate_desktop(monkeypatch) -> None:
+    # No test may enumerate or send WM_CLOSE to real Riot windows.
+    monkeypatch.setattr(external_apps, "_riot_client_window_handles", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(external_apps, "_post_close_message", Mock(side_effect=AssertionError))
+    monkeypatch.delenv(external_apps.ENV_KEEP_RIOT_CLIENT_WINDOW, raising=False)
 
 
 def _touch_exe(path: Path) -> Path:
@@ -215,6 +227,7 @@ def test_ensure_external_apps_launches_league_via_riot_client_api(
     tmp_path: Path,
 ) -> None:
     _isolate_app_env(monkeypatch)
+    monkeypatch.setattr(external_apps, "close_riot_client_windows_after_launch", Mock())
     league = _touch_exe(
         tmp_path / "Riot Games" / "League of Legends" / "LeagueClient.exe"
     )
@@ -255,6 +268,7 @@ def test_ensure_external_apps_falls_back_to_launch_args_when_api_unavailable(
     tmp_path: Path,
 ) -> None:
     _isolate_app_env(monkeypatch)
+    monkeypatch.setattr(external_apps, "close_riot_client_windows_after_launch", Mock())
     league = _touch_exe(
         tmp_path / "Riot Games" / "League of Legends" / "LeagueClient.exe"
     )
@@ -494,6 +508,11 @@ def test_ensure_external_apps_keeps_riot_client_when_league_pre_running(
 class _FakeApiProcess:
     def __init__(self, info: dict) -> None:
         self.info = info
+        self.pid = 42
+
+    def cmdline(self) -> list[str]:
+        assert self.info["name"] == "RiotClientServices.exe"
+        return self.info["cmdline"]
 
 
 def test_find_running_riot_client_api_parses_cmdline(monkeypatch) -> None:
@@ -510,9 +529,11 @@ def test_find_running_riot_client_api_parses_cmdline(monkeypatch) -> None:
             }
         ),
     ]
-    monkeypatch.setattr(
-        external_apps.psutil, "process_iter", lambda attrs: iter(processes)
-    )
+    def iter_processes(attrs):
+        assert attrs == ["name"]
+        return iter(processes)
+
+    monkeypatch.setattr(external_apps.psutil, "process_iter", iter_processes)
 
     endpoint = external_apps._find_running_riot_client_api()
 
@@ -522,6 +543,7 @@ def test_find_running_riot_client_api_parses_cmdline(monkeypatch) -> None:
 def test_find_running_riot_client_api_returns_none_without_credentials(
     monkeypatch,
 ) -> None:
+    _isolate_app_env(monkeypatch)
     processes = [
         _FakeApiProcess(
             {
@@ -537,6 +559,28 @@ def test_find_running_riot_client_api_returns_none_without_credentials(
     assert external_apps._find_running_riot_client_api() is None
 
 
+@pytest.mark.parametrize("pid,trusted", [(42, True), (41, True), (42, False)])
+def test_normal_riot_client_uses_only_its_validated_lockfile(
+    monkeypatch, tmp_path, pid, trusted
+) -> None:
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    path = tmp_path / "Riot Games" / "Riot Client" / "Config" / "lockfile"
+    path.parent.mkdir(parents=True)
+    path.write_text(f"Riot Client:{pid}:29543:local-key:https", encoding="utf-8")
+    proc = _FakeApiProcess({"name": "RiotClientServices.exe", "cmdline": []})
+    monkeypatch.setattr(external_apps.psutil, "process_iter", lambda attrs: iter([proc]))
+    monkeypatch.setattr(
+        external_apps.LcuConnection, "is_trusted_local_connection", lambda _: trusted
+    )
+
+    endpoint = external_apps._find_running_riot_client_api()
+
+    if trusted and pid == proc.pid:
+        assert endpoint == ("https://127.0.0.1:29543", ("riot", "local-key"))
+    else:
+        assert endpoint is None
+
+
 def test_free_localhost_port_returns_bindable_port() -> None:
     import socket
 
@@ -547,104 +591,218 @@ def test_free_localhost_port_returns_bindable_port() -> None:
         sock.bind(("127.0.0.1", port))
 
 
-def test_launch_league_via_riot_client_api_posts_product_launch(monkeypatch) -> None:
-    endpoint = ("https://127.0.0.1:29543", ("riot", "tok123"))
-    monkeypatch.setattr(external_apps, "_find_running_riot_client_api", lambda: endpoint)
-    calls: list[dict] = []
+_ENDPOINT = ("https://127.0.0.1:29543", ("riot", "tok123"))
 
-    class _Response:
-        status_code = 200
 
-    def fake_post(url, *, auth, verify, timeout):
-        calls.append({"url": url, "auth": auth, "verify": verify})
-        return _Response()
+def _agreement(acceptance="Accepted"):
+    return Mock(status_code=200, json=lambda: {"acceptance": acceptance})
 
-    monkeypatch.setattr(external_apps.requests, "post", fake_post)
 
+@pytest.fixture
+def riot(monkeypatch):
+    """Isolate the live desktop, network and clock, including all retry paths."""
+    http = Mock()
+    http.get.return_value = _agreement()
+    http.post.return_value = Mock(status_code=200)
+    http.__enter__ = Mock(return_value=http)
+    http.__exit__ = Mock(return_value=False)
+    monkeypatch.setattr(external_apps.requests, "Session", lambda: http)
+    monkeypatch.setattr(external_apps, "_league_client_process_seen", lambda: False)
+    monkeypatch.setattr(external_apps, "_find_running_riot_client_api", lambda: _ENDPOINT)
+    monkeypatch.setattr(external_apps, "start_cmd_once", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(external_apps, "start_exe_once", Mock(side_effect=AssertionError))
+    clock = Mock()
+    clock.now = 0.0
+    clock.monotonic.side_effect = lambda: clock.now
+    clock.sleep.side_effect = lambda sec: setattr(clock, "now", clock.now + sec)
+    monkeypatch.setattr(external_apps, "time", clock)
+    return http
+
+
+def test_launch_league_via_riot_client_api_posts_product_launch(riot) -> None:
     assert external_apps.launch_league_via_riot_client_api() is True
-    assert calls == [
-        {
-            "url": "https://127.0.0.1:29543"
-            + external_apps.RIOT_PRODUCT_LAUNCH_PATH,
-            "auth": ("riot", "tok123"),
-            "verify": False,
-        }
-    ]
-
-
-def test_launch_league_via_riot_client_api_treats_read_timeout_as_dispatched(
-    monkeypatch,
-) -> None:
-    endpoint = ("https://127.0.0.1:29543", ("riot", "tok123"))
-    monkeypatch.setattr(external_apps, "_find_running_riot_client_api", lambda: endpoint)
-
-    def fake_post(url, *, auth, verify, timeout):
-        raise external_apps.requests.ReadTimeout("slow launcher")
-
-    monkeypatch.setattr(external_apps.requests, "post", fake_post)
-
-    assert external_apps.launch_league_via_riot_client_api() is True
-
-
-def test_launch_league_via_riot_client_api_rejects_error_status(monkeypatch) -> None:
-    endpoint = ("https://127.0.0.1:29543", ("riot", "tok123"))
-    monkeypatch.setattr(external_apps, "_find_running_riot_client_api", lambda: endpoint)
-
-    class _Response:
-        status_code = 403
-
-    monkeypatch.setattr(
-        external_apps.requests, "post", lambda url, **_kw: _Response()
+    assert riot.trust_env is False
+    assert riot.verify is False
+    assert riot.auth == _ENDPOINT[1]
+    riot.get.assert_called_once_with(
+        _ENDPOINT[0] + "/eula/v1/agreement",
+        timeout=(1.0, 2.0),
+        allow_redirects=False,
+    )
+    riot.post.assert_called_once_with(
+        _ENDPOINT[0] + external_apps.RIOT_PRODUCT_LAUNCH_PATH,
+        timeout=external_apps.RIOT_CLIENT_API_REQUEST_TIMEOUT_SEC,
+        allow_redirects=False,
     )
 
-    assert external_apps.launch_league_via_riot_client_api() is False
+
+def test_launch_league_via_riot_client_api_treats_read_timeout_as_dispatched(riot) -> None:
+    riot.post.side_effect = external_apps.requests.ReadTimeout("slow launcher")
+
+    assert external_apps.launch_league_via_riot_client_api() is True
+    assert riot.post.call_count == 1
 
 
-def test_launch_league_via_riot_client_api_fails_on_connection_error(
-    monkeypatch,
-) -> None:
-    endpoint = ("https://127.0.0.1:29543", ("riot", "tok123"))
-    monkeypatch.setattr(external_apps, "_find_running_riot_client_api", lambda: endpoint)
-
-    def fake_post(url, *, auth, verify, timeout):
-        raise external_apps.requests.ConnectionError("api down")
-
-    monkeypatch.setattr(external_apps.requests, "post", fake_post)
+def test_launch_league_via_riot_client_api_rejects_error_status(riot) -> None:
+    riot.post.return_value = Mock(status_code=403)
 
     assert external_apps.launch_league_via_riot_client_api() is False
+    assert riot.post.call_count == 1
+    assert external_apps.time.now == 0.0
+
+
+def test_launch_league_via_riot_client_api_fails_on_connection_error(riot) -> None:
+    riot.get.side_effect = external_apps.requests.ConnectionError("api down")
+
+    assert external_apps.launch_league_via_riot_client_api(ready_timeout_sec=3) is False
+    assert external_apps.time.now == 3.0
+    assert riot.get.call_count == 3
+    riot.post.assert_not_called()
 
 
 def test_launch_league_via_riot_client_api_starts_services_when_absent(
-    monkeypatch,
+    monkeypatch, riot
 ) -> None:
-    started_cmds: list[list[str]] = []
+    start = Mock(return_value=True)
+    monkeypatch.setattr(external_apps, "_start_riot_client_services_with_api", start)
     monkeypatch.setattr(
-        external_apps,
-        "_start_riot_client_services_with_api",
-        lambda *, logger=None: (
-            started_cmds.append(["started"]) or True
-        ),
+        external_apps, "_find_running_riot_client_api",
+        Mock(side_effect=[None, None, _ENDPOINT]),
     )
-    endpoint = ("https://127.0.0.1:29543", ("riot", "tok123"))
-    findings: list[object] = [None, None, endpoint]
-    monkeypatch.setattr(
-        external_apps,
-        "_find_running_riot_client_api",
-        lambda: findings.pop(0),
-    )
-    sleeps: list[float] = []
-    monkeypatch.setattr(external_apps.time, "sleep", sleeps.append)
 
-    class _Response:
-        status_code = 200
+    assert external_apps.launch_league_via_riot_client_api(league_exe="custom") is True
+    start.assert_called_once_with(league_exe="custom", logger=None)
+    assert external_apps.time.sleep.call_count == 1
+    assert riot.post.call_count == 1
 
+
+def test_cold_start_waits_for_readiness_and_retries_play_with_fresh_endpoint(
+    monkeypatch, riot
+) -> None:
+    refreshed = ("https://127.0.0.1:29544", ("riot", "new-key"))
     monkeypatch.setattr(
-        external_apps.requests, "post", lambda url, **_kw: _Response()
+        external_apps, "_find_running_riot_client_api",
+        Mock(side_effect=[_ENDPOINT] * 4 + [refreshed]),
     )
+    riot.get.side_effect = [
+        external_apps.requests.ConnectionError(), _agreement("Pending"),
+        _agreement(), _agreement(), _agreement(),
+    ]
+    riot.post.side_effect = [Mock(status_code=s) for s in (464, 424, 204)]
+    messages = []
+    startup = external_apps._Startup(on_progress=messages.append)
+
+    assert external_apps.start_league_client_once(league_exe="", startup=startup)
+    assert riot.get.call_count == 5
+    assert riot.post.call_count == 3
+    assert all(
+        call.args[0].endswith(external_apps.RIOT_PRODUCT_LAUNCH_PATH)
+        for call in riot.post.call_args_list
+    )
+    assert riot.post.call_args.args[0].startswith(refreshed[0])
+    assert riot.auth == refreshed[1]
+    assert any("업데이트" in m for m in messages)
+
+
+@pytest.mark.parametrize("code", [404, 424, 464, 503])
+def test_riot_startup_errors_retry_until_play_is_accepted(riot, code) -> None:
+    riot.post.side_effect = [Mock(status_code=code), Mock(status_code=200)]
 
     assert external_apps.launch_league_via_riot_client_api() is True
-    assert started_cmds == [["started"]]
-    assert len(sleeps) == 1
+    assert riot.post.call_count == 2
+    assert external_apps.time.now == 0.5
+
+
+def test_unregistered_route_and_slow_get_do_not_count_as_dispatch(riot) -> None:
+    riot.get.side_effect = [
+        Mock(status_code=404), external_apps.requests.ReadTimeout(), _agreement()
+    ]
+    assert external_apps.launch_league_via_riot_client_api()
+    assert riot.get.call_count == 3
+    assert riot.post.call_count == 1
+    assert external_apps.time.now == 1.5
+
+
+@pytest.mark.parametrize("status", [403, 424, 464])
+def test_persistent_riot_refusal_keeps_launcher_open_without_command_fallback(
+    monkeypatch, tmp_path, riot, status
+) -> None:
+    _isolate_app_env(monkeypatch)
+    riot.post.return_value = Mock(status_code=status)
+    messages = []
+    monkeypatch.setattr(external_apps, "running_status_for_exe_paths", lambda paths: {})
+    monkeypatch.setattr(
+        external_apps, "riot_client_services_exe_path", Mock(side_effect=AssertionError)
+    )
+    external_apps.ensure_external_apps_running_once(
+        league_exe=str(tmp_path / "LeagueClient.exe"), on_progress=messages.append
+    )
+    assert external_apps.time.now == (0 if status == 403 else 90)
+    assert "Play" in messages[-1]
+    assert 1 <= riot.post.call_count < 30
+
+
+def test_cancel_stops_delayed_close_and_queued_opgg_launch(monkeypatch, tmp_path) -> None:
+    _isolate_app_env(monkeypatch)
+    stop = threading.Event()
+    stop.set()
+    opgg = _touch_exe(tmp_path / "Programs" / "OP.GG" / "OP.GG.exe")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(external_apps, "running_status_for_exe_paths", lambda paths: {})
+    monkeypatch.setattr(external_apps, "start_exe_process_once", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(external_apps, "start_league_client_once", Mock(side_effect=AssertionError))
+    external_apps.ensure_external_apps_running_once(opgg_exe=str(opgg), stop=stop)
+    assert not external_apps.close_riot_client_windows_after_launch(
+        startup=external_apps._Startup(stop=stop)
+    )
+
+
+def test_unaccepted_agreement_never_posts_or_launches_a_second_client(
+    monkeypatch, riot
+) -> None:
+    riot.get.return_value = _agreement("Pending")
+    messages = []
+    monkeypatch.setattr(external_apps, "riot_client_services_exe_path", Mock(side_effect=AssertionError))
+
+    assert not external_apps.start_league_client_once(
+        league_exe="", startup=external_apps._Startup(on_progress=messages.append)
+    )
+    assert external_apps.time.now == external_apps.RIOT_CLIENT_API_READY_TIMEOUT_SEC
+    assert 1 < riot.get.call_count < 30
+    riot.post.assert_not_called()
+    assert sum("약관" in m for m in messages) == 1
+
+
+def test_manual_play_during_retry_stops_requests_and_does_not_close_riot(
+    monkeypatch, riot, tmp_path
+) -> None:
+    _isolate_app_env(monkeypatch)
+    riot.post.return_value = Mock(status_code=464)
+    monkeypatch.setattr(
+        external_apps, "_league_client_process_seen", lambda: external_apps.time.now > 0
+    )
+    monkeypatch.setattr(external_apps, "running_status_for_exe_paths", lambda paths: {})
+    close = Mock()
+    monkeypatch.setattr(external_apps, "close_riot_client_windows_after_launch", close)
+
+    external_apps.ensure_external_apps_running_once(league_exe=str(tmp_path / "LeagueClient.exe"))
+    assert riot.post.call_count == 1
+    close.assert_not_called()
+
+
+def test_cancel_during_readiness_check_skips_play_and_fallback(monkeypatch, riot) -> None:
+    stop = threading.Event()
+
+    def on_get(*_args, **_kwargs):
+        stop.set()
+        return _agreement()
+
+    riot.get.side_effect = on_get
+    monkeypatch.setattr(external_apps, "riot_client_services_exe_path", Mock(side_effect=AssertionError))
+    assert not external_apps.start_league_client_once(
+        league_exe="", startup=external_apps._Startup(stop=stop)
+    )
+    riot.post.assert_not_called()
 
 
 def test_start_riot_client_services_with_api_builds_credential_args(

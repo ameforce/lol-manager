@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from lolmanager.cli.entrypoint import main
+from lolmanager.launcher import main
 
 
 if __name__ == "__main__":
