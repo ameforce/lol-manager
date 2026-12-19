@@ -63,6 +63,7 @@ from lolmanager.platform.runtime import is_frozen
 from lolmanager.platform.external_apps import (
     LeagueClientExitGuard,
     close_running_opgg,
+    ensure_external_apps_running_once,
     league_client_exe_path,
 )
 from lolmanager.platform.resolution_detector import (
@@ -83,6 +84,7 @@ from lolmanager.gui.ui_theme import (
 MAX_LOG_LINES = 2000
 LOG_POLL_MS = 60
 LOG_BURST_LIMIT = 200
+_EXTERNAL_STARTUP_DONE = object()
 STOP_GRACE_SEC = 3.0
 EXTERNAL_SYNC_MS = 250
 EXTERNAL_SYNC_INGAME_MS = 1500
@@ -646,6 +648,7 @@ class LolManagerGui:
         self._ui_busy_until: float = 0.0
 
         self._external_sync_stop = threading.Event()
+        self._startup_pending = True
         self._external_sync_q: "queue.Queue[_ExternalSyncSnapshot]" = queue.Queue(
             maxsize=1
         )
@@ -699,7 +702,7 @@ class LolManagerGui:
         self.running_var = tk.StringVar(value="Stopped")
         self.client_state_var = tk.StringVar(value="UNKNOWN")
         self.my_turn_var = tk.StringVar(value="False")
-        self.client_visible_var = tk.StringVar(value="Unknown")
+        self.client_visible_var = tk.StringVar(value="LoL 시작 중…")
         self.account_rank_var = tk.StringVar(value="솔로 랭크 · LoL 로그인 대기")
         self.proc_usage_var = tk.StringVar(value="CPU -  MEM -")
         self.last_msg_var = tk.StringVar(value="")
@@ -855,6 +858,30 @@ class LolManagerGui:
 
         if self._auto_start_pending:
             self.root.after(250, self.start)
+
+    def _begin_external_startup(self) -> None:
+        if self._closing:
+            return
+        logging.getLogger("lolmanager").info("LOLManager 창 표시 완료. 외부 앱 확인 시작.")
+        self._append_log("LoL과 OP.GG 실행 상태를 확인하고 있습니다.")
+        threading.Thread(
+            target=self._run_external_startup, name="external-startup", daemon=True
+        ).start()
+
+    def _run_external_startup(self) -> None:
+        # Only the Tk thread consumes these events and changes widget state.
+        logger = logging.getLogger("lolmanager")
+        try:
+            ensure_external_apps_running_once(
+                logger=logger,
+                stop=self._external_sync_stop,
+                on_progress=self._log_q.put,
+            )
+        except Exception:
+            logger.exception("외부 앱 자동 실행 점검 실패")
+            self._log_q.put("자동 실행 실패. Riot Client에서 Play를 눌러 주세요.")
+        finally:
+            self._log_q.put(_EXTERNAL_STARTUP_DONE)
 
     def _schedule_auto_ban_refresh(
         self,
@@ -1515,7 +1542,9 @@ class LolManagerGui:
         btns = ttk.Frame(root)
         btns.pack(side=tk.TOP, fill=tk.X, pady=(10, 0))
 
-        self.btn_start = ttk.Button(btns, text="Start", command=self.start)
+        self.btn_start = ttk.Button(
+            btns, text="Start", command=self.start, state=tk.DISABLED
+        )
         self.btn_stop = ttk.Button(
             btns, text="Stop", command=self.stop, state=tk.DISABLED
         )
@@ -2365,6 +2394,9 @@ class LolManagerGui:
             )
 
     def start(self, *, _auto_recover: bool = False) -> None:
+        # A CLI child would otherwise start a second Riot/OP.GG launch.
+        if getattr(self, "_startup_pending", False):
+            return
         if self.proc and self.proc.poll() is None:
             return
         preference_saved = self._persist_continue_after_game_preference()
@@ -2662,7 +2694,10 @@ class LolManagerGui:
                 if item is None:
                     self._finalize_process()
                     break
-                if isinstance(item, RuntimeEvent):
+                if item is _EXTERNAL_STARTUP_DONE:
+                    self._startup_pending = False
+                    self.btn_start.configure(state=tk.NORMAL)
+                elif isinstance(item, RuntimeEvent):
                     self._apply_runtime_event(item)
                 else:
                     self._append_log(str(item))
@@ -2923,9 +2958,6 @@ class LolManagerGui:
         if state.league_running is not None:
             self._last_confirmed_league_running = state.league_running
         league_running = getattr(self, "_last_confirmed_league_running", None)
-        if league_running is None:
-            # An inconclusive first probe cannot establish that the client closed.
-            league_running = True
         self._external_sync_last = state
 
         mtime_ns = int(state.config_mtime_ns)
@@ -2960,7 +2992,7 @@ class LolManagerGui:
             self._refresh_match_stats(force=False)
 
         in_game = bool(state.in_game)
-        league_running = bool(league_running)
+        starting = getattr(self, "_startup_pending", False)
 
         if not in_game and bool(getattr(self, "_update_apply_authorized", False)):
             if self._maybe_apply_staged_update(trigger="external-idle"):
@@ -2968,8 +3000,13 @@ class LolManagerGui:
 
         # `is_game_client_active()` can remain true briefly after LeagueClient has
         # exited.  The process guard is authoritative for our shutdown sequence.
+        if league_running is None:
+            # A first inconclusive probe must not arm the client exit guard.
+            self.client_visible_var.set("LoL 시작 중…" if starting else "Unknown")
+            self.root.after(EXTERNAL_SYNC_MS, self._sync_external_state)
+            return
         if not league_running:
-            self.client_visible_var.set("Closed")
+            self.client_visible_var.set("LoL 시작 중…" if starting else "Closed")
             want_topmost = False
             if self._client_seen_once:
                 now = time.monotonic()
@@ -3022,10 +3059,11 @@ class LolManagerGui:
         self.client_visible_var.set(
             "InGame" if in_game else "Minimized" if minimized else "Visible" if visible else "Hidden"
         )
-        self._auto_iconify_manager_if_unfocused(
-            league_visible=visible,
-            manager_has_focus=self._is_manager_window_foreground(),
-        )
+        if not starting or visible or in_game:
+            self._auto_iconify_manager_if_unfocused(
+                league_visible=visible,
+                manager_has_focus=self._is_manager_window_foreground(),
+            )
         if not self._is_ui_busy():
             self._apply_lol_topmost(visible and state.league_foreground and not in_game)
             if visible and rect is not None:
@@ -3307,6 +3345,7 @@ def main() -> None:
         root.lift()
     except Exception:
         pass
+    root.after_idle(app._begin_external_startup)
     root.mainloop()
     app.launch_staged_update_after_mainloop()
 
