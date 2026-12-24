@@ -8,10 +8,12 @@ from unittest import mock
 
 from bs4 import BeautifulSoup
 import pytest
+import requests
 
 from lolmanager.core import opgg_rank
 from lolmanager.core.opgg_rank import LeagueAccount, OpggRank, OpggRankClient, parse_opgg_rank
 from lolmanager.core.postgame_match import RecentMatch
+from lolmanager.core.solo_rank import SoloRank
 
 
 ACCOUNT = LeagueAccount("kr", "Test Player", "KR1")
@@ -84,6 +86,7 @@ def test_stale_rank_requests_profile_update_and_reads_new_lp():
     rank = client.lookup(ACCOUNT, now - 180)
 
     assert rank.label() == "솔로 랭크 · 플래티넘 2 · 25 LP"
+    assert rank.before_refresh == SoloRank("플래티넘 2", 50)
     client._refresh_actions.assert_called_once_with([ASSET])
     client._run_action.assert_has_calls(
         [
@@ -183,6 +186,124 @@ def test_monitor_waits_for_the_finished_game_in_lcu_and_retries_opgg(monkeypatch
     assert notices[-4:] == [
         "솔로 랭크 · 대전 결과 대기",
         "솔로 랭크 · 전적 갱신 중…",
-        "솔로 랭크 · 전적 갱신 대기",
-        "솔로 랭크 · 골드 1 · 24 LP",
+        "솔로 랭크 · 골드 1 · 50 LP · 마지막 기록",
+        "솔로 랭크 · 골드 1 · 24 LP (이전 50 LP, -26 LP) · OP.GG",
     ]
+
+
+def test_korean_solo_profile_uses_application_headers_and_ignores_flex_and_peak():
+    now = time.time()
+    page = profile(updated=now, tier="플래티넘 1", points=42)
+    page.find(string="Ranked Solo/Duo").replace_with("개인/2인 랭크")
+    page.find(string="Ranked Flex").replace_with("자유 랭크")
+    page.select("section")[-1].append(
+        BeautifulSoup(
+            "<div><strong>에메랄드 3</strong> 93 LP 최고 티어</div>", "html.parser"
+        )
+    )
+    session = requests.Session()
+    response = requests.Response()
+    response.status_code = 200
+    response._content = str(page).encode()
+    response._content_consumed = True
+    session.get = mock.MagicMock(return_value=response)
+
+    rank = OpggRankClient(session, mock.Mock()).lookup(ACCOUNT, now - 3)
+
+    assert session.get.call_args.args == (
+        "https://op.gg/ko/lol/summoners/kr/Test%20Player-KR1",
+    )
+    assert session.headers["User-Agent"].startswith("LOLManager/")
+    assert session.headers["Accept-Language"].startswith("ko-KR")
+    assert rank.label() == "솔로 랭크 · 플래티넘 1 · 42 LP"
+
+
+@pytest.mark.parametrize(
+    "problem", ["forbidden", "limited", "invalid", "pending", "stale"]
+)
+def test_unavailable_opgg_uses_solo_client_rank_and_backs_off(monkeypatch, problem):
+    now = time.time()
+    client = mock.Mock()
+    if problem in {"forbidden", "limited"}:
+        response = requests.Response()
+        response.status_code = 403 if problem == "forbidden" else 429
+        client.lookup.side_effect = requests.HTTPError(response=response)
+    elif problem == "invalid":
+        client.lookup.side_effect = ValueError()
+    elif problem == "pending":
+        client.lookup.return_value = None
+    else:
+        client.lookup.return_value = OpggRank("골드 1", 5, now - 86401)
+    local = SoloRank("골드 2", 60)
+    monkeypatch.setattr(opgg_rank, "current_solo_rank", lambda _: local)
+
+    rank, source, retry = opgg_rank._lookup_rank(
+        client, mock.Mock(), ACCOUNT, now - 30, True
+    )
+
+    assert rank == local
+    assert source == "LoL 클라이언트"
+    assert retry == (300 if problem in {"forbidden", "limited"} else 30)
+
+
+def test_monitor_resumes_when_match_history_never_catches_up(monkeypatch):
+    stop = mock.Mock()
+    stop.is_set.side_effect = (False, False, True)
+    now = 10_000.0
+    monkeypatch.setattr(
+        opgg_rank,
+        "time",
+        SimpleNamespace(
+            monotonic=mock.Mock(side_effect=(100, 220, 221)), time=lambda: now
+        ),
+    )
+    monkeypatch.setattr(opgg_rank, "LcuClient", mock.MagicMock())
+    monkeypatch.setattr(opgg_rank, "current_league_account", lambda _: ACCOUNT)
+    monkeypatch.setattr(opgg_rank, "postgame_id", lambda _: 102)
+    monkeypatch.setattr(
+        opgg_rank,
+        "latest_match",
+        lambda _: RecentMatch(100, now - 900, "MATCHED_GAME", 420),
+    )
+    client = mock.Mock()
+    client.lookup.return_value = OpggRank("골드 1", 5, now - 600)
+    monkeypatch.setattr(opgg_rank, "OpggRankClient", lambda *_: client)
+    monkeypatch.setattr(
+        opgg_rank, "current_solo_rank", lambda _: SoloRank("골드 1", 29)
+    )
+    notices = []
+
+    opgg_rank.monitor_opgg_rank(stop, notices.append)
+
+    client.lookup.assert_called_once_with(ACCOUNT, now, require_match=False)
+    assert notices[-2:] == [
+        "솔로 랭크 · 대전 결과 대기",
+        "솔로 랭크 · 골드 1 · 29 LP · LoL 클라이언트",
+    ]
+
+
+def test_account_switch_during_lookup_never_saves_or_displays_another_rank(monkeypatch):
+    other = LeagueAccount("kr", "Different", "KR1")
+    stop = mock.Mock()
+    stop.is_set.side_effect = (False, False, True)
+    monkeypatch.setattr(opgg_rank, "LcuClient", mock.MagicMock())
+    monkeypatch.setattr(
+        opgg_rank,
+        "current_league_account",
+        mock.Mock(side_effect=(ACCOUNT, other, other, other)),
+    )
+    monkeypatch.setattr(opgg_rank, "postgame_id", lambda _: None)
+    monkeypatch.setattr(opgg_rank, "latest_match", lambda _: None)
+    client = mock.Mock()
+    client.lookup.side_effect = (
+        OpggRank("골드 1", 35, time.time()),
+        OpggRank("실버 4", 10, time.time()),
+    )
+    monkeypatch.setattr(opgg_rank, "OpggRankClient", lambda *_: client)
+    notices = []
+    with mock.patch.object(opgg_rank.RankHistory, "record") as record:
+        opgg_rank.monitor_opgg_rank(stop, notices.append)
+    assert record.call_count == 1
+    assert record.call_args.args[0].tier == "실버 4"
+    assert notices[-1] == "솔로 랭크 · 실버 4 · 10 LP · OP.GG"
+    assert all("골드" not in line for line in notices)
