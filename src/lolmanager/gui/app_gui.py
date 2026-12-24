@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import logging
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -39,6 +40,14 @@ from lolmanager.core.champion_names import normalize_name
 from lolmanager.core.gui_preferences import (
     load_continue_after_game_preference,
     save_continue_after_game_preference,
+)
+from lolmanager.core.lcu_client import (
+    LcuClient,
+    PHASE_CHAMP_SELECT,
+    PHASE_LOBBY,
+    PHASE_MATCHMAKING,
+    PHASE_NONE,
+    PHASE_READY_CHECK,
 )
 from lolmanager.core.role_setting_data import load_role_setting_data
 from lolmanager.core.runtime_events import RuntimeEvent, parse_runtime_event
@@ -655,6 +664,7 @@ class LolManagerGui:
         self._external_sync_thread: Optional[threading.Thread] = None
         self._external_sync_last: Optional[_ExternalSyncSnapshot] = None
         self._rank_updates: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self._draft_roles: queue.SimpleQueue[str | None] = queue.SimpleQueue()
         self._last_confirmed_league_running: Optional[bool] = None
         self._stop_requested_at: Optional[float] = None
         self._restart_after_exit = False
@@ -1535,9 +1545,7 @@ class LolManagerGui:
 
         self._render_role_setting()
 
-        ttk.Label(root, textvariable=self.account_rank_var).pack(
-            side=tk.TOP, anchor=tk.W, pady=(8, 0)
-        )
+        self._build_rank_row(root)
 
         btns = ttk.Frame(root)
         btns.pack(side=tk.TOP, fill=tk.X, pady=(10, 0))
@@ -1599,6 +1607,30 @@ class LolManagerGui:
             self.lbl_last.bind("<Configure>", self._on_last_label_configure)
         except Exception:
             pass
+
+    def _build_rank_row(self, parent: ttk.Frame) -> None:
+        row = ttk.Frame(parent)
+        row.pack(side=tk.TOP, fill=tk.X, pady=(8, 0))
+        self._rank_prefix = ttk.Label(row)
+        self._rank_delta = ttk.Label(row)
+        self._rank_suffix = ttk.Label(row)
+        for label in (self._rank_prefix, self._rank_delta, self._rank_suffix):
+            label.pack(side=tk.LEFT)
+        self.account_rank_var.trace_add("write", self._render_rank_row)
+        self._render_rank_row()
+
+    def _render_rank_row(self, *_args: object) -> None:
+        text = self.account_rank_var.get()
+        delta = re.search(r"[+-]\d[\d,]* LP(?=\))", text)
+        if delta is None:
+            self._rank_prefix.configure(text=text)
+            self._rank_delta.configure(text="", foreground="")
+            self._rank_suffix.configure(text="")
+            return
+        color = self._status_color_from_kind("ok" if delta[0].startswith("+") else "bad")
+        self._rank_prefix.configure(text=text[:delta.start()])
+        self._rank_delta.configure(text=delta[0], foreground=color)
+        self._rank_suffix.configure(text=text[delta.end():])
 
     def _install_status_color_traces(self) -> None:
         try:
@@ -2905,6 +2937,8 @@ class LolManagerGui:
         stop = self._external_sync_stop
         q = self._external_sync_q
         next_at = time.monotonic()
+        next_role_check = 0.0
+        lcu = LcuClient(timeout_sec=0.3)
         last_snapshot: Optional[_ExternalSyncSnapshot] = None
 
         while not stop.is_set():
@@ -2930,13 +2964,47 @@ class LolManagerGui:
                 except queue.Full:
                     pass
 
+                if (
+                    snapshot.league_running
+                    and not snapshot.in_game
+                    and now >= next_role_check
+                    and self.proc is None
+                ):
+                    next_role_check = now + 1.0
+                    try:
+                        self._observe_idle_draft(lcu)
+                    except Exception:
+                        logging.getLogger("lolmanager").debug(
+                            "대기 중 포지션 조회 실패", exc_info=True
+                        )
+
             next_at = now + self._external_sync_poll_sec(
                 bool(last_snapshot.in_game) if last_snapshot is not None else False
             )
+        lcu.session.close()
+
+    def _observe_idle_draft(self, lcu: LcuClient) -> None:
+        # Keep Role visible when the GUI starts halfway through a draft. Read only.
+        phase = lcu.get_gameflow_phase()
+        if phase == PHASE_CHAMP_SELECT:
+            position = lcu.get_local_player_position()
+            if position.ok and position.value in ROLE_LABEL_KO:
+                self._draft_roles.put(position.value)
+        elif phase in {PHASE_LOBBY, PHASE_MATCHMAKING, PHASE_READY_CHECK, PHASE_NONE}:
+            self._draft_roles.put(None)
 
     def _sync_external_state(self) -> None:
         if bool(getattr(self, "_closing", False)):
             return
+        draft_roles = getattr(self, "_draft_roles", None)
+        if draft_roles is not None:
+            try:
+                while True:
+                    observed = draft_roles.get_nowait()
+                    if self.proc is None:
+                        self._set_role(observed)
+            except queue.Empty:
+                pass
         rank_updates = getattr(self, "_rank_updates", None)
         if rank_updates is not None:
             rank = None
