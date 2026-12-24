@@ -355,6 +355,7 @@ class LcuOutcome(str, Enum):
     MALFORMED_RESPONSE = "malformed_response"
     NO_LOCAL_PLAYER = "no_local_player"
     NO_POSITION = "no_position"
+    POSITION_CHANGED = "position_changed"
     NO_CURRENT_ACTION = "no_current_action"
     CHAMPION_NOT_FOUND = "champion_not_found"
     REQUEST_FAILED = "request_failed"
@@ -678,6 +679,7 @@ class LcuClient:
         self._aram_selection: Optional[_AramSelection] = None
         self._aram_catalog: Optional[list[dict[str, Any]]] = None
         self.background_swap_monitor = False
+        self.expected_champ_select_position: str | None = None
         self._answered_swaps: dict[str, int] = {}
         self._swap_session_id: Optional[str] = None
         self.last_champ_select_action_timings: dict[str, float] = {}
@@ -2057,6 +2059,10 @@ class LcuClient:
         if not result.ok:
             return result
 
+        changed = self._position_change(result.value)
+        if changed:
+            return changed
+
         action_key = str(action_type or "").casefold()
         candidates = [
             action
@@ -2077,10 +2083,21 @@ class LcuClient:
             value=(in_progress or candidates)[0],
         )
 
+    def _position_change(self, snapshot: ChampSelectSnapshot) -> LcuDecision | None:
+        expected = self.expected_champ_select_position
+        actual = snapshot.assigned_position
+        if expected and actual and actual != expected:
+            return LcuDecision(LcuOutcome.POSITION_CHANGED, value=actual)
+        return None
+
     def _get_local_action_by_id(self, action_id: int) -> LcuDecision:
         result = self.get_champ_select_snapshot()
         if not result.ok:
             return result
+
+        changed = self._position_change(result.value)
+        if changed:
+            return changed
 
         for action in result.value.actions:
             if action.id == action_id:
@@ -2124,6 +2141,8 @@ class LcuClient:
 
         while True:
             action = self._get_local_action_by_id(action_id)
+            if action.status == LcuOutcome.POSITION_CHANGED:
+                return action
             now = time.monotonic()
             if action.ok and action.value.champion_id == champion_id:
                 self._record_champ_select_action_timing(
@@ -2168,6 +2187,8 @@ class LcuClient:
 
         while True:
             action = self._get_local_action_by_id(action_id)
+            if action.status == LcuOutcome.POSITION_CHANGED:
+                return action
             now = time.monotonic()
             if action.ok and action.value.completed:
                 self._record_champ_select_action_timing(
@@ -2387,6 +2408,14 @@ class LcuClient:
         if not champion.ok:
             return champion
 
+        if self.expected_champ_select_position:
+            # Resolving a name may involve another request during a role swap.
+            latest = self.get_local_action_state(action_type, require_in_progress=complete)
+            if not latest.ok:
+                return latest
+            if latest.value.id != action.value.id:
+                return LcuDecision(LcuOutcome.NO_CURRENT_ACTION, reason="local action changed")
+
         patch = self.request(
             "PATCH",
             f"/lol-champ-select/v1/session/actions/{action.value.id}",
@@ -2403,12 +2432,14 @@ class LcuClient:
         if complete:
             confirm_timeout_sec = champ_select_action_confirm_timeout_sec()
             self.last_champ_select_action_timings = {}
-            self._wait_for_action_champion(
+            assignment = self._wait_for_action_champion(
                 action.value.id,
                 int(champion.value),
                 timeout_sec=confirm_timeout_sec,
                 metric_name="assignment",
             )
+            if assignment.status == LcuOutcome.POSITION_CHANGED:
+                return assignment
 
             completed = self._complete_champ_select_action(
                 action.value.id, int(champion.value)
@@ -2420,6 +2451,8 @@ class LcuClient:
                 timeout_sec=confirm_timeout_sec,
                 metric_name="completion",
             )
+            if completed_action.status == LcuOutcome.POSITION_CHANGED:
+                return completed_action
             if not completed_action.ok:
                 if (
                     completed.reason

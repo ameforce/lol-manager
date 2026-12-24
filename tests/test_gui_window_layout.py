@@ -21,6 +21,57 @@ def layout_root(tk_interpreter):
     root.withdraw()
 
 
+@pytest.mark.parametrize("dark", [True, False])
+def test_rank_delta_color_and_clear_on_status_change(layout_root, dark):
+    import tkinter as tk
+    from tkinter import ttk
+
+    from lolmanager.core.solo_rank import SoloRank
+
+    root = layout_root
+    root.geometry("520x100+100+100")
+    gui = app_gui.LolManagerGui.__new__(app_gui.LolManagerGui)
+    gui._ui_theme = mock.Mock(is_dark=dark)
+    gui.account_rank_var = tk.StringVar(root, value="솔로 랭크 · 조회 중…")
+    parent = ttk.Frame(root, padding=10)
+    parent.pack(fill="x")
+    try:
+        gui._build_rank_row(parent)
+        labels = (gui._rank_prefix, gui._rank_delta, gui._rank_suffix)
+        for text, amount, color in (
+            (
+                SoloRank("플래티넘 1", 21).label(SoloRank("플래티넘 1", 42))
+                + " · OP.GG",
+                "-21 LP",
+                "bad",
+            ),
+            (
+                SoloRank("마스터", 1234).label(SoloRank("다이아몬드 1", 95))
+                + " · LoL 클라이언트",
+                "+1,239 LP",
+                "ok",
+            ),
+            (SoloRank("그랜드마스터", 550).label(SoloRank("마스터", 550)), "", None),
+            ("솔로 랭크 · 골드 1 · 0 LP · OP.GG", "", None),
+            ("솔로 랭크 · 조회 중…", "", None),
+        ):
+            gui.account_rank_var.set(text)
+            root.update_idletasks()
+            assert "".join(label.cget("text") for label in labels) == text
+            assert gui._rank_delta.cget("text") == amount
+            assert str(
+                gui._rank_delta.cget("foreground")
+            ) == gui._status_color_from_kind(color)
+            assert all(
+                str(label.cget("foreground")) == "" for label in (labels[0], labels[2])
+            )
+            assert all(
+                label.winfo_width() >= label.winfo_reqwidth() for label in labels
+            )
+    finally:
+        parent.destroy()
+
+
 @pytest.mark.parametrize("updates_enabled", [False, True])
 def test_footer_reserves_version_space_when_log_and_update_status_change(layout_root, updates_enabled):
     tk = pytest.importorskip("tkinter")
