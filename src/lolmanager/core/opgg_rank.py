@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import json
 import re
@@ -15,27 +15,17 @@ import requests
 from lolmanager.core.lcu_client import LcuClient
 from lolmanager.core.opgg_http import next_page_stream, read_limited_text_response
 from lolmanager.core.postgame_match import latest_match, postgame_id
+from lolmanager.core.solo_rank import RankHistory, SoloRank, current_solo_rank
 
 
 OPGG_ORIGIN = "https://op.gg"
 _PROFILE_MAX_AGE_SEC = 24 * 60 * 60
 _HISTORY_WAIT_SEC = 120
 _REFRESH_RETRY_SEC = 30
+_LOOKUP_INTERVAL_SEC = 300
 # Clash and ARAM: Mayhem are absent from OP.GG's web match history.
 _OPGG_UNLISTED_QUEUES = {700, 2400}
-_SOLO_RANK_TITLES = {"Ranked Solo/Duo", "솔로랭크", "솔로 랭크"}
-_TIERS = {
-    "Iron": "아이언",
-    "Bronze": "브론즈",
-    "Silver": "실버",
-    "Gold": "골드",
-    "Platinum": "플래티넘",
-    "Emerald": "에메랄드",
-    "Diamond": "다이아몬드",
-    "Master": "마스터",
-    "Grandmaster": "그랜드마스터",
-    "Challenger": "챌린저",
-}
+_SOLO_RANK_TITLES = {"Ranked Solo/Duo", "개인/2인 랭크", "솔로랭크", "솔로 랭크"}
 _ACTION_REFERENCE = re.compile(
     r'createServerReference\)\("([a-f0-9]{32,64})",[^;\n]{0,250}?"(renewalStatus|renewal)"\)'
 )
@@ -51,23 +41,16 @@ class LeagueAccount:
     @property
     def profile_url(self) -> str:
         riot_id = quote(f"{self.game_name}-{self.tagline}", safe="")
-        return f"{OPGG_ORIGIN}/lol/summoners/{self.region}/{riot_id}"
+        return f"{OPGG_ORIGIN}/ko/lol/summoners/{self.region}/{riot_id}"
 
 
 @dataclass(frozen=True)
-class OpggRank:
-    tier: str
-    league_points: int | None
+class OpggRank(SoloRank):
     updated_at: float | None
+    before_refresh: SoloRank | None = None
 
     def stale(self, *, match_finished_at: float, now: float) -> bool:
         return _stale_profile_date(self.updated_at, match_finished_at, now)
-
-    def label(self) -> str:
-        points = (
-            f" · {self.league_points:,} LP" if self.league_points is not None else ""
-        )
-        return f"솔로 랭크 · {self.tier}{points}"
 
 
 def _stale_profile_date(
@@ -182,20 +165,54 @@ def _parse_rank(page: BeautifulSoup, updated_at: float | None) -> OpggRank:
             return OpggRank("언랭크", None, updated_at)
         lp = re.search(r"(\d[\d,]*)\s*LP\b", rank.parent.get_text(" ", strip=True))
         base, _, division = tier.partition(" ")
-        if lp and (base in _TIERS or base in _TIERS.values()):
-            label = f"{_TIERS.get(base, base)} {division}".strip()
-            return OpggRank(label, int(lp.group(1).replace(",", "")), updated_at)
+        if lp:
+            try:
+                solo = SoloRank.from_parts(
+                    base, division, int(lp.group(1).replace(",", ""))
+                )
+            except ValueError:
+                continue
+            return OpggRank(solo.tier, solo.league_points, updated_at)
     raise ValueError("OP.GG solo rank could not be read")
+
+
+def _with_pre_refresh_rank(
+    rank: OpggRank, page: BeautifulSoup, old_timestamp: float | None
+) -> OpggRank:
+    # Both pages must have passed the account check and be ordered in time.
+    if (
+        old_timestamp is None
+        or rank.updated_at is None
+        or old_timestamp >= rank.updated_at
+    ):
+        return rank
+    try:
+        old = _parse_rank(page, old_timestamp)
+    except ValueError:
+        return rank
+    if old.league_points is None:
+        return rank
+    return replace(rank, before_refresh=SoloRank(old.tier, old.league_points))
 
 
 class OpggRankClient:
     def __init__(self, session: requests.Session, stop: Event) -> None:
         self.session = session
+        self.session.headers.update(
+            {
+                "User-Agent": "LOLManager/1.1 (+https://github.com/ameforce/LOLManager)",
+                "Accept-Language": "ko-KR,ko;q=0.9",
+            }
+        )
         self.stop = stop
         self._actions_by_asset: dict[str, dict[str, str]] = {}
 
     def lookup(
-        self, account: LeagueAccount, match_finished_at: float, *, require_match: bool = False
+        self,
+        account: LeagueAccount,
+        match_finished_at: float,
+        *,
+        require_match: bool = False,
     ) -> OpggRank | None:
         page = self._profile(account)
         metadata = _profile_metadata(page, account)
@@ -214,7 +231,8 @@ class OpggRankClient:
                         match_finished_at, require_match=True, now=time.time()
                     ):
                         return None
-                    return _parse_rank(updated_page, updated.updated_at)
+                    rank = _parse_rank(updated_page, updated.updated_at)
+                    return _with_pre_refresh_rank(rank, page, metadata.updated_at)
             except ValueError, requests.RequestException:
                 pass  # The previous page can still be used for a background lookup.
 
@@ -225,7 +243,7 @@ class OpggRankClient:
     def _profile(self, account: LeagueAccount, *, fresh: bool = False) -> BeautifulSoup:
         with self.session.get(
             account.profile_url,
-            headers={"Accept-Language": "en-US", "Cache-Control": "no-cache"},
+            headers={"Accept": "text/html,application/xhtml+xml"},
             params={"_": int(time.time())} if fresh else None,
             timeout=(3, 7),
             stream=True,
@@ -309,7 +327,7 @@ class OpggRankClient:
 
     def _refresh_actions(self, assets: list[str]) -> dict[str, str]:
         # Try the known Update component's chunk first, then its other assets if the build changes.
-        assets.sort(key=lambda url: "/1874-" not in url)
+        assets.sort(key=lambda url: not any(chunk in url for chunk in ("/4078-", "/1874-")))
         deadline = time.monotonic() + 8
         for url in assets:
             if self.stop.is_set() or time.monotonic() >= deadline:
@@ -364,23 +382,53 @@ class OpggRankClient:
         return {}
 
 
+def _lookup_rank(
+    opgg: OpggRankClient,
+    lcu: LcuClient,
+    account: LeagueAccount,
+    finished_at: float,
+    require_match: bool,
+) -> tuple[SoloRank | None, str, int]:
+    delay = _REFRESH_RETRY_SEC
+    try:
+        rank = opgg.lookup(account, finished_at, require_match=require_match)
+        if rank and not rank.stale(match_finished_at=finished_at, now=time.time()):
+            return rank, "OP.GG", _LOOKUP_INTERVAL_SEC
+        pending = "전적 갱신 대기"
+    except (ValueError, requests.RequestException) as exc:
+        if isinstance(exc, requests.HTTPError) and exc.response is not None:
+            if exc.response.status_code in {403, 429}:
+                delay = _LOOKUP_INTERVAL_SEC
+        pending = "OP.GG 조회 재시도 대기"
+
+    local = current_solo_rank(lcu)
+    if local is not None:
+        return local, "LoL 클라이언트", delay
+    return None, pending, delay
+
+
 def monitor_opgg_rank(stop: Event, publish: Callable[[str], None]) -> None:
     lcu = LcuClient()
     with lcu.session, requests.Session() as session:
         opgg = OpggRankClient(session, stop)
         account = None
-        rank = None
+        history = None
         match = None
         ended_id = None
-        history_wait_until = next_lookup = 0.0
+        postgame_at = history_wait_until = next_lookup = 0.0
         while not stop.is_set():
             current = current_league_account(lcu)
             if current != account:
-                account, rank, match = current, None, None
+                account, match = current, None
+                history = (
+                    RankHistory(account.region, account.puuid) if account else None
+                )
                 ended_id = None
-                history_wait_until = next_lookup = 0.0
-                publish("솔로 랭크 · 조회 중…" if account else "솔로 랭크 · LoL 로그인 대기")
-            if account is None:
+                postgame_at = history_wait_until = next_lookup = 0.0
+                publish(
+                    "솔로 랭크 · 조회 중…" if account else "솔로 랭크 · LoL 로그인 대기"
+                )
+            if account is None or history is None:
                 stop.wait(5)
                 continue
 
@@ -389,25 +437,28 @@ def monitor_opgg_rank(stop: Event, publish: Callable[[str], None]) -> None:
             new_postgame = postgame is not None and postgame != ended_id
             if new_postgame:
                 ended_id = postgame
+                postgame_at = time.time()
                 history_wait_until = now + _HISTORY_WAIT_SEC
                 next_lookup = 0.0
 
             latest = latest_match(lcu)
             new_match = latest is not None and (
                 match is None
-                or (latest.game_id != match.game_id and latest.finished_at >= match.finished_at)
+                or (
+                    latest.game_id != match.game_id
+                    and latest.finished_at >= match.finished_at
+                )
             )
             if new_match:
                 match = latest
                 next_lookup = 0.0
 
             if match is not None and (
-                match.game_id == ended_id
-                or (new_match and now >= history_wait_until)
+                match.game_id == ended_id or (new_match and now >= history_wait_until)
             ):
-                history_wait_until = 0.0
+                postgame_at = history_wait_until = 0.0
 
-            if history_wait_until:
+            if now < history_wait_until:
                 if new_postgame:
                     publish("솔로 랭크 · 대전 결과 대기")
                 stop.wait(5)
@@ -418,29 +469,32 @@ def monitor_opgg_rank(stop: Event, publish: Callable[[str], None]) -> None:
 
             if now >= next_lookup:
                 wall_time = time.time()
-                finished_at = match.finished_at if match else 0.0
+                # LCU history may still show the previous game after the deadline.
+                finished_at = postgame_at or (match.finished_at if match else 0.0)
                 require_match = (
-                    match is not None
+                    not postgame_at
+                    and match is not None
                     and match.game_type in {"", "MATCHED_GAME"}
                     and match.queue_id not in _OPGG_UNLISTED_QUEUES
                     and wall_time - finished_at <= _PROFILE_MAX_AGE_SEC
                 )
-                delay = _REFRESH_RETRY_SEC
-                try:
-                    updated_rank = opgg.lookup(account, finished_at, require_match=require_match)
-                    if updated_rank is None:
-                        text = "솔로 랭크 · 전적 갱신 대기"
-                    else:
-                        rank = updated_rank
-                        stale = rank.stale(match_finished_at=finished_at, now=time.time())
-                        text = rank.label() + (" · 갱신 대기" if stale else "")
-                        delay = _REFRESH_RETRY_SEC if stale else 300
-                except ValueError, requests.RequestException:
-                    if require_match or rank is None:
-                        text = "솔로 랭크 · OP.GG 조회 재시도 대기"
-                    else:
-                        text = rank.label() + " · 갱신 실패"
+                rank, status, delay = _lookup_rank(
+                    opgg, lcu, account, finished_at, require_match
+                )
                 if current_league_account(lcu) == account:
-                    publish(text)
+                    if rank is not None:
+                        history.record(
+                            rank,
+                            before_refresh=rank.before_refresh
+                            if isinstance(rank, OpggRank)
+                            else None,
+                        )
+                        publish(f"{rank.label(history.previous)} · {status}")
+                    elif history.current is not None:
+                        publish(
+                            f"{history.current.label(history.previous)} · 마지막 기록"
+                        )
+                    else:
+                        publish(f"솔로 랭크 · {status}")
                 next_lookup = time.monotonic() + delay
             stop.wait(5)
