@@ -28,6 +28,7 @@ from lolmanager.platform.external_apps import (
 )
 from lolmanager.core.match_timing import append_match_duration, format_duration_mmss
 from lolmanager.core.lcu_client import (
+    ChampSelectSnapshot,
     GameMode,
     GameModeSnapshot,
     LcuClient,
@@ -314,6 +315,63 @@ class RoleLcuAttempt:
     role: Optional[str]
     loop_action: LcuLoopAction
     outcome: str
+
+
+class _RoleChanged(Exception):
+    """Leave the current pick/ban plan without leaving the draft."""
+
+    def __init__(self, role: str) -> None:
+        super().__init__(role)
+        self.role = role
+
+
+def _check_draft_role(snapshot: object, role: str) -> None:
+    assigned = getattr(snapshot, "assigned_position", None)
+    if assigned in ROLE_ORDER and assigned != role:
+        raise _RoleChanged(assigned)
+
+
+def _draft_snapshot(lcu: LcuClient) -> ChampSelectSnapshot | None:
+    read = getattr(lcu, "get_champ_select_snapshot", None)
+    if not callable(read):
+        return None
+    try:
+        result = read()
+    except RequestException:
+        return None
+    return result.value if result.ok else None
+
+
+def _local_action_done(snapshot: object, action_type: str) -> bool:
+    return any(
+        action.type == action_type and action.completed
+        for action in getattr(snapshot, "actions", ())
+    )
+
+
+def _publish_position_change(old: str, role: str, logger: logging.Logger) -> None:
+    logger.info("LCU 포지션 감지(변경 전 %s): %s", old, role)
+    RUNTIME_STATE.pick_target = ""
+    RUNTIME_STATE.my_pick_turn_miss_streak = 0
+    _set_my_pick_turn(False, time.monotonic(), logger)
+    emit_runtime_event("role", role)
+
+
+def _observe_position_until_game_start(lcu: LcuClient, logger: logging.Logger) -> None:
+    expected = getattr(lcu, "expected_champ_select_position", None)
+    if expected not in ROLE_ORDER:
+        return
+    snapshot = _draft_snapshot(lcu)
+    assigned = getattr(snapshot, "assigned_position", None)
+    if assigned not in ROLE_ORDER or assigned == expected:
+        return
+    # A role without a configured champion may change back before manual lock-in.
+    if not _local_action_done(snapshot, "pick") and any(
+        action.type == "pick" for action in snapshot.actions
+    ):
+        raise _RoleChanged(assigned)
+    _publish_position_change(expected, assigned, logger)
+    lcu.expected_champ_select_position = assigned
 
 
 @dataclass(frozen=True)
@@ -937,6 +995,11 @@ def _champ_select_action_attempt_via_lcu(
             result = decision_fn(
                 champion_name, action_type=action_type, complete=complete
             )
+            if (
+                getattr(result, "status", None) == LcuOutcome.POSITION_CHANGED
+                and result.value in ROLE_ORDER
+            ):
+                raise _RoleChanged(result.value)
             outcome = _lcu_status_label(result)
             if getattr(result, "ok", False):
                 mode = "완료" if complete else "선택"
@@ -981,6 +1044,8 @@ def _champ_select_action_attempt_via_lcu(
                 champion_name,
             )
             return ChampSelectLcuAttempt(True, LcuLoopAction.ACT_LCU, "success")
+    except _RoleChanged:
+        raise
     except RequestException as exc:
         logger.debug(
             "LCU 챔피언 action 요청 실패(%s,type=%s): %s",
@@ -2925,6 +2990,7 @@ def _wait_for_game_start_and_monitor(
     _set_client_state(ClientState.WAIT_GAME_START, time.monotonic(), logger)
     wait_iter = 0
     next_aram_poll_at = 0.0
+    next_role_poll_at = 0.0
     last_aram_failure: Optional[tuple[LcuOutcome, str]] = None
     while True:
         if RUNTIME_STATE.league_exit_guard is not None and RUNTIME_STATE.league_exit_guard.should_exit():
@@ -2964,6 +3030,13 @@ def _wait_for_game_start_and_monitor(
         ):
             _set_client_state(ClientState.INGAME, time.monotonic(), logger)
             break
+        if (
+            not passive_champ_select
+            and phase == PHASE_CHAMP_SELECT
+            and time.monotonic() >= next_role_poll_at
+        ):
+            _observe_position_until_game_start(lcu, logger)
+            next_role_poll_at = time.monotonic() + 0.5
         if (
             aram_active
             and aram_preferences is not None
@@ -3067,6 +3140,7 @@ def _commit_ban_with_timing(
     interval_sec: float,
     time_left: Optional[float] = None,
     expected_session_identity: Optional[str] = None,
+    role: str = "",
 ) -> ChampSelectLcuAttempt:
     if expected_session_identity is not None:
         snapshot_fn = getattr(lcu, "get_champ_select_snapshot", None)
@@ -3085,6 +3159,10 @@ def _commit_ban_with_timing(
         latest_identity = champ_select_session_identity(latest_raw)
         if latest_identity != expected_session_identity:
             return _champ_select_session_reset_attempt("identity_changed")
+        if role:
+            _check_draft_role(latest_result.value, role)
+        if _local_action_done(latest_result.value, "ban"):
+            return ChampSelectLcuAttempt(True, LcuLoopAction.ACT_LCU, "ban_completed")
         latest_time_left = champ_select_time_left_seconds(latest_raw)
         if latest_time_left is not None:
             time_left = latest_time_left
@@ -3213,6 +3291,16 @@ def _wait_for_late_ban_and_reconcile_pick_pool(
                 candidate_ids or {},
             )
 
+        _check_draft_role(snapshot, role)
+        if _local_action_done(snapshot, "ban") or _local_action_done(snapshot, "pick"):
+            return (
+                current_index,
+                pick_pool[current_index][0],
+                "",
+                ChampSelectLcuAttempt(True, LcuLoopAction.ACT_LCU, "ban_closed"),
+                candidate_ids or {},
+            )
+
         next_index, candidate_ids = _reconcile_pick_pool_availability(
             lcu,
             pick_pool,
@@ -3319,6 +3407,7 @@ def _wait_for_late_ban_and_reconcile_pick_pool(
                 interval_sec=interval_sec,
                 time_left=time_left,
                 expected_session_identity=session_identity,
+                role=role,
             ),
             candidate_ids or {},
         )
@@ -3817,18 +3906,22 @@ def _run_automation(
             continue
         role = role_attempt.role
 
-        champ_info = None
-        if role:
-            champ_info = config.get(role)
-            if not champ_info:
-                logger.warning(
-                    "포지션 %s의 챔피언 설정이 없습니다. GUI에서 설정 후 다시 실행하세요(lolmanager-config).",
-                    role,
-                )
-        else:
+        if not role:
             logger.warning("포지션을 알 수 없어 챔피언 설정을 건너뜁니다.")
+            continue
 
-        if champ_info:
+        def select_for_role(role: str) -> bool | None:
+            # Rebuild all role-specific state, including resolved candidate IDs.
+            snapshot = _draft_snapshot(lcu)
+            _check_draft_role(snapshot, role)
+            if _local_action_done(snapshot, "pick"):
+                return postgame.wait_for_game()
+
+            champ_info = config.get(role)
+            if not champ_info or not champ_info.get("champion"):
+                logger.warning("포지션 %s의 챔피언 설정이 없어 수동 선택을 기다립니다.", role)
+                return postgame.wait_for_game()
+
             champion_raw = champ_info.get("champion")
             if isinstance(champion_raw, (list, tuple)):
                 champion_name = str(champion_raw[0]) if champion_raw else ""
@@ -3855,6 +3948,7 @@ def _run_automation(
                 current_index=pick_index,
                 candidate_ids=None,
                 logger=logger,
+                snapshot=snapshot,
             )
             champion_name, ban_name = pick_pool[pick_index]
             if pick_index:
@@ -3879,7 +3973,7 @@ def _run_automation(
             if _handle_champ_select_phase_exit(
                 prepick_lcu_attempt, lcu, "프리픽", logger
             ):
-                continue
+                return None
             if prepick_lcu_attempt.completed:
                 _set_client_state(ClientState.PREPICK, time.monotonic(), logger)
             elif prepick_lcu_attempt.loop_action == LcuLoopAction.WAIT_AUTHORITATIVE:
@@ -3893,7 +3987,7 @@ def _run_automation(
                         "프리픽 검색 fallback 템플릿이 없어 이미지 처리를 건너뜁니다: %s",
                         tpl_prepick,
                     )
-                    continue
+                    return None
                 while True:
                     rect = _visible_rect_or_wait(logger, "프리픽 검색", interval_sec)
                     if rect is None:
@@ -3933,11 +4027,12 @@ def _run_automation(
                     time.sleep(interval_sec)
 
                 if restart_cycle:
-                    continue
+                    return None
 
                 rect = _visible_rect_or_wait(logger, "프리픽 입력", interval_sec)
                 if rect is None:
-                    continue
+                    return None
+                _check_draft_role(_draft_snapshot(lcu), role)
                 typed = search_and_act(
                     rect,
                     tpl_prepick,
@@ -3950,7 +4045,7 @@ def _run_automation(
                     logger.warning(
                         "챔피언 검색 입력 실패(검색창/입력 문제). 사이클을 재시도합니다."
                     )
-                    continue
+                    return None
                 _set_client_state(ClientState.PREPICK, time.monotonic(), logger)
                 logger.info("챔피언 검색 입력: %s", champion_name)
 
@@ -3967,9 +4062,9 @@ def _run_automation(
                             click_relative(rect, (pick_coord[0], pick_coord[1]))
                     except Exception as exc:
                         logger.warning("챔피언 선택 좌표 클릭 실패: %s", exc)
-                        continue
+                        return None
                     if restart_cycle:
-                        continue
+                        return None
                     logger.info("챔피언 선택 좌표 클릭: %s", pick_coord)
                 else:
                     logger.info(
@@ -3996,7 +4091,7 @@ def _run_automation(
                 candidate_ids=availability_candidate_ids,
             )
             if _handle_champ_select_phase_exit(ban_lcu_attempt, lcu, "밴", logger):
-                continue
+                return None
             if ban_lcu_attempt.completed:
                 _set_client_state(ClientState.BANPICK, time.monotonic(), logger)
             elif ban_lcu_attempt.loop_action == LcuLoopAction.WAIT_AUTHORITATIVE:
@@ -4011,7 +4106,7 @@ def _run_automation(
                         "밴 검색 fallback 템플릿이 없어 이미지 처리를 건너뜁니다: %s",
                         tpl_banpick_search,
                     )
-                    return
+                    return False
                 logger.info("밴 챔피언 검색 시작: %s", ban_name)
                 ban_search_misses = 0
                 while True:
@@ -4061,11 +4156,12 @@ def _run_automation(
                     time.sleep(interval_sec)
 
                 if restart_cycle:
-                    continue
+                    return None
 
                 rect = _visible_rect_or_wait(logger, "밴 입력", interval_sec)
                 if rect is None:
-                    continue
+                    return None
+                _check_draft_role(_draft_snapshot(lcu), role)
                 typed = search_and_act(
                     rect,
                     tpl_banpick_search,
@@ -4078,7 +4174,7 @@ def _run_automation(
                     logger.warning(
                         "밴 챔피언 입력 실패(검색창/입력 문제). 사이클을 재시도합니다."
                     )
-                    continue
+                    return None
                 _set_client_state(ClientState.BANPICK, time.monotonic(), logger)
                 logger.info("밴 챔피언 입력: %s", ban_name)
 
@@ -4094,9 +4190,9 @@ def _run_automation(
                         click_relative(rect, (pick_coord[0], pick_coord[1]))
                 except Exception as exc:
                     logger.warning("밴 챔피언 선택 좌표 클릭 실패: %s", exc)
-                    continue
+                    return None
                 if restart_cycle:
-                    continue
+                    return None
                 logger.info("밴 챔피언 선택 좌표 클릭: %s", pick_coord)
 
                 while tpl_ban_button.exists():
@@ -4125,6 +4221,7 @@ def _run_automation(
                     ):
                         restart_cycle = True
                         break
+                    _check_draft_role(_draft_snapshot(lcu), role)
                     clicked = search_and_act(
                         rect, tpl_ban_button, threshold=threshold, click=True
                     )
@@ -4135,13 +4232,18 @@ def _run_automation(
                     time.sleep(interval_sec)
 
                 if restart_cycle:
-                    continue
+                    return None
 
             if tpl_banpick_wait_opt is None:
                 _set_client_state(ClientState.PICK, time.monotonic(), logger)
 
             disabled_ready_signal_streak = 0
             while True:
+                snapshot = _draft_snapshot(lcu)
+                _check_draft_role(snapshot, role)
+                if _local_action_done(snapshot, "pick"):
+                    _set_my_pick_turn(False, time.monotonic(), logger)
+                    break
                 next_pick_index, availability_candidate_ids = (
                     _reconcile_pick_pool_availability(
                         lcu,
@@ -4149,6 +4251,7 @@ def _run_automation(
                         current_index=pick_index,
                         candidate_ids=availability_candidate_ids,
                         logger=logger,
+                        snapshot=snapshot,
                     )
                 )
                 if next_pick_index != pick_index:
@@ -4641,6 +4744,7 @@ def _run_automation(
 
                 if ready_click_hit is not None:
                     center, _roi_bgr, _score = ready_click_hit
+                    _check_draft_role(_draft_snapshot(lcu), role)
                     try:
                         click_screen(center)
                     except Exception as exc:
@@ -4663,14 +4767,26 @@ def _run_automation(
 
             if restart_cycle:
                 _set_my_pick_turn(False, time.monotonic(), logger)
-                continue
+                return None
 
-            should_continue = postgame.wait_for_game()
-            if should_continue is None:
-                continue
-            if not should_continue:
-                logger.info("한 게임 모드 완료. 자동화를 종료합니다.")
-                return
+            return postgame.wait_for_game()
+
+        while True:
+            lcu.expected_champ_select_position = role
+            try:
+                should_continue = select_for_role(role)
+                break
+            except _RoleChanged as changed:
+                _publish_position_change(role, changed.role, logger)
+                role = changed.role
+            finally:
+                lcu.expected_champ_select_position = None
+
+        if should_continue is None:
+            continue
+        if not should_continue:
+            logger.info("한 게임 모드 완료. 자동화를 종료합니다.")
+            return
 
         logger.info("다음 매칭 사이클을 시작합니다.")
 
